@@ -115,6 +115,33 @@ class BalanceIntegrationTests extends IntegrationTestBase {
 	}
 
 	@Test
+	void lowLimitIsOptionalButAtLeastTheCut() {
+		activeUser("emp@example.com", Role.MEMBER);
+		Client e = loggedIn("emp@example.com");
+		// Cut 6.40: below → 400, equal → OK, empty → OK.
+		MvcTestResult belowCut = e.post("/api/balances",
+				body(e, "Low", "DAY", 1, null).replace("\"lowLimit\":\"25\"", "\"lowLimit\":\"6.39\""));
+		assertThat(belowCut).hasStatus(HttpStatus.BAD_REQUEST);
+		assertThat(belowCut).bodyJson().extractingPath("$.error").isEqualTo("validation_error");
+		MvcTestResult equalCut = e.post("/api/balances",
+				body(e, "Equal", "DAY", 1, null).replace("\"lowLimit\":\"25\"", "\"lowLimit\":\"6.40\""));
+		assertThat(equalCut).hasStatus(HttpStatus.CREATED);
+		assertThat(equalCut).bodyJson().extractingPath("$.balance.lowLimit").isEqualTo("6.40");
+		MvcTestResult noLimit = e.post("/api/balances",
+				body(e, "NoLimit", "DAY", 1, null).replace("\"lowLimit\":\"25\"", "\"lowLimit\":\"\""));
+		assertThat(noLimit).hasStatus(HttpStatus.CREATED);
+		assertThat(noLimit).bodyJson().extractingPath("$.balance.lowLimit").isNull();
+		String id = id("NoLimit");
+
+		// Edit checks it too.
+		MvcTestResult editBelow = e.put("/api/balances/" + id,
+				body(e, "NoLimit", "DAY", 1, null).replace("\"lowLimit\":\"25\"", "\"lowLimit\":\"5\""));
+		assertThat(editBelow).hasStatus(HttpStatus.BAD_REQUEST);
+		assertThat(editBelow).bodyJson().extractingPath("$.error").isEqualTo("validation_error");
+		assertThat(count("balances")).isEqualTo(2);
+	}
+
+	@Test
 	void guessFromAPastStartAndUrgentFirst() {
 		activeUser("boss@example.com", Role.OWNER);
 		Client b = loggedIn("boss@example.com");

@@ -510,6 +510,9 @@ public class BalanceService {
 		CategoryKinds.checkFits(category.getKind(), "EXPENSE");
 		BigDecimal lowLimit = (request.lowLimit() != null && !request.lowLimit().isBlank())
 				? moneyOrZero("lowLimit", request.lowLimit()) : null;
+		if (lowLimit != null && lowLimit.compareTo(cut) < 0) {
+			throw invalid("lowLimit: must be at least the cut");
+		}
 		int warnDays = (request.warnDays() != null) ? request.warnDays() : 7;
 		if (warnDays < 0 || warnDays > 365) {
 			throw invalid("warnDays: must be 0 to 365");
