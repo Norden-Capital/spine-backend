@@ -51,7 +51,7 @@ public class BalanceController {
 	}
 
 	@Operation(summary = "Add a balance", description = "The start amount is the first top-up: one company expense "
-			+ "(with the proof), like a recharge.")
+			+ "(with the proof), like a recharge. 1 to 10 cuts; errors name the item, e.g. cuts[1].amount.")
 	@ApiResponse(responseCode = "201", description = "Created")
 	@ApiResponse(responseCode = "400", description = "validation_error, proof_required, future_date",
 			content = @Content(schema = @Schema(implementation = ApiError.class)))
@@ -61,7 +61,10 @@ public class BalanceController {
 		return ResponseEntity.status(HttpStatus.CREATED).body(this.service.create(actor, body));
 	}
 
-	@Operation(summary = "Change a balance", description = "Full replace. The amount is changed with fix.")
+	@Operation(summary = "Change a balance", description = "Full replace. The amount is changed with fix. The cuts sent "
+			+ "replace the cuts: a cut with its id keeps its series, one without an id is new.")
+	@ApiResponse(responseCode = "400", description = "validation_error (e.g. cuts[0].id: not a cut of this balance)",
+			content = @Content(schema = @Schema(implementation = ApiError.class)))
 	@PutMapping({ "/api/balances/{id}", "/api/admin/balances/{id}" })
 	public BalanceApi.BalanceDetail update(@AuthenticationPrincipal AuthUser actor, @PathVariable UUID id,
 			@Valid @RequestBody BalanceApi.BalanceRequest body) {

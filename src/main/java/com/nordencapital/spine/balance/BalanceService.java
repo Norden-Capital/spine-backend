@@ -39,6 +39,8 @@ import com.nordencapital.spine.balance.BalanceApi.Balance;
 import com.nordencapital.spine.balance.BalanceApi.BalanceDetail;
 import com.nordencapital.spine.balance.BalanceApi.BalanceList;
 import com.nordencapital.spine.balance.BalanceApi.BalanceRequest;
+import com.nordencapital.spine.balance.BalanceApi.Cut;
+import com.nordencapital.spine.balance.BalanceApi.CutRequest;
 import com.nordencapital.spine.balance.BalanceApi.FixRequest;
 import com.nordencapital.spine.balance.BalanceApi.HistoryItem;
 import com.nordencapital.spine.balance.BalanceApi.RechargeRequest;
@@ -89,9 +91,17 @@ public class BalanceService {
 
 	private static final DateTimeFormatter DAY = DateTimeFormatter.ofPattern("EEE d MMM", Locale.ENGLISH);
 
-	private static final String COLUMNS = "id, name, website, category_id, cut, repeat_unit, repeat_every, anchor_date, "
-			+ "low_limit, warn_days, note, start_amount, start_date, start_seq, created_by, created_at, updated_by, "
-			+ "updated_at, deleted_at, deleted_by";
+	private static final String COLUMNS = "id, name, website, category_id, low_limit, warn_days, note, start_amount, "
+			+ "start_date, start_seq, created_by, created_at, updated_by, updated_at, deleted_at, deleted_by";
+
+	private static final String CUT_COLUMNS = "id, balance_id, position, label, amount, repeat_unit, repeat_every, "
+			+ "anchor_date";
+
+	/** Most cuts a balance may have. */
+	static final int MAX_CUTS = 10;
+
+	/** Longest cut label. */
+	static final int LABEL_MAX = 60;
 
 	private static final Logger logger = LoggerFactory.getLogger(BalanceService.class);
 
@@ -139,8 +149,8 @@ public class BalanceService {
 	@Transactional(readOnly = true)
 	public BalanceList list(AuthUser principal) {
 		User viewer = this.actors.active(principal);
-		List<Row> rows = this.jdbc.query("SELECT " + COLUMNS + " FROM balances WHERE deleted_at IS NULL",
-				BalanceService::map);
+		List<Row> rows = withCuts(
+				this.jdbc.query("SELECT " + COLUMNS + " FROM balances WHERE deleted_at IS NULL", BalanceService::map));
 		Views views = views(rows, viewer);
 		List<Balance> items = new ArrayList<>(rows.stream().map(views::balance).toList());
 		items.sort(URGENT_FIRST);
@@ -180,12 +190,11 @@ public class BalanceService {
 	}
 
 	/**
-	 * Newest first: the events, and between them the cuts Spine guessed (grouped). DELETED
-	 * and RESTORED lines are not a start point: the cuts go on across them (the guess goes
-	 * on while in the trash), split in two groups.
+	 * Newest first: the events, and between them the cuts Spine guessed (grouped, one line
+	 * per cut, with its label). DELETED and RESTORED lines are not a start point: the cuts go
+	 * on across them (the guess goes on while in the trash), split in two groups.
 	 */
 	private static List<HistoryItem> history(Row row, List<EventRow> events, LocalDate today, Views views) {
-		BalanceMath math = row.math();
 		List<HistoryItem> items = new ArrayList<>();
 		BigDecimal start = null;
 		LocalDate startDate = null;
@@ -197,26 +206,84 @@ public class BalanceService {
 				startDate = e.date();
 			}
 			items.add(new HistoryItem(e.kind(), e.date(), money(e.amount()), money(e.guessBefore()),
-					money(e.startAfter()), e.transactionId(), views.user(e.userId()), null, null, null, null, null));
+					money(e.startAfter()), e.transactionId(), views.user(e.userId()), null, null, null, null, null, null,
+					null));
 			if (start == null) {
 				continue;
 			}
 			LocalDate to = (i + 1 < events.size()) ? events.get(i + 1).date() : today;
-			long count = math.cutsBetween(e.date(), to);
-			if (count > 0) {
-				// Never more than what was left (= cut × count, capped at the guess then).
-				BigDecimal total = math.guess(start, startDate, row.cut(), e.date())
-					.subtract(math.guess(start, startDate, row.cut(), to));
-				if (startPoint || total.signum() > 0) {
-					LocalDate first = math.nextCutAfter(e.date());
-					LocalDate last = math.cut(math.firstAfter(to) - 1);
-					items.add(new HistoryItem("CUTS", last, null, null, null, null, null, count, first, last,
-							Totals.money(row.cut()), Totals.money(total)));
-				}
-			}
+			BigDecimal left = row.schedule().guess(start, startDate, e.date());
+			items.addAll(cutLines(row.cuts(), e.date(), to, left, startPoint));
 		}
 		Collections.reverse(items);
 		return items;
+	}
+
+	/**
+	 * One CUTS line per cut with cut dates in (from, to], oldest last date first. The cut
+	 * dates are taken in date order (same day: cut order) from what was left, so the totals
+	 * never add up to more than that. A line with total 0 is only shown right after a
+	 * start point.
+	 */
+	private static List<HistoryItem> cutLines(List<CutRow> cuts, LocalDate from, LocalDate to, BigDecimal left,
+			boolean startPoint) {
+		int n = cuts.size();
+		long[] counts = new long[n];
+		long[] next = new long[n];
+		BigDecimal[] totals = new BigDecimal[n];
+		for (int c = 0; c < n; c++) {
+			BalanceMath math = cuts.get(c).math();
+			counts[c] = math.cutsBetween(from, to);
+			next[c] = math.firstAfter(from);
+			totals[c] = BigDecimal.ZERO;
+		}
+		BigDecimal all = BigDecimal.ZERO;
+		for (int c = 0; c < n; c++) {
+			all = all.add(cuts.get(c).amount().multiply(BigDecimal.valueOf(counts[c])));
+		}
+		if (all.compareTo(left) <= 0) {
+			// Nothing ran dry: each cut took all its dates.
+			for (int c = 0; c < n; c++) {
+				totals[c] = cuts.get(c).amount().multiply(BigDecimal.valueOf(counts[c]));
+			}
+		}
+		else {
+			// Walk the cut dates in order until nothing is left.
+			long[] done = new long[n];
+			while (left.signum() > 0) {
+				int pick = -1;
+				LocalDate date = null;
+				for (int c = 0; c < n; c++) {
+					if (done[c] < counts[c]) {
+						LocalDate d = cuts.get(c).math().cut(next[c] + done[c]);
+						if (date == null || d.isBefore(date)) {
+							date = d;
+							pick = c;
+						}
+					}
+				}
+				if (pick < 0) {
+					break;
+				}
+				BigDecimal take = cuts.get(pick).amount().min(left);
+				totals[pick] = totals[pick].add(take);
+				left = left.subtract(take);
+				done[pick]++;
+			}
+		}
+		List<HistoryItem> lines = new ArrayList<>();
+		for (int c = 0; c < n; c++) {
+			if (counts[c] == 0 || !(startPoint || totals[c].signum() > 0)) {
+				continue;
+			}
+			CutRow cut = cuts.get(c);
+			LocalDate first = cut.math().cut(next[c]);
+			LocalDate last = cut.math().cut(next[c] + counts[c] - 1);
+			lines.add(new HistoryItem("CUTS", last, null, null, null, null, null, counts[c], first, last,
+					Totals.money(cut.amount()), Totals.money(totals[c]), cut.id(), cut.label()));
+		}
+		lines.sort(Comparator.comparing(HistoryItem::date));
+		return lines;
 	}
 
 	private static String money(BigDecimal value) {
@@ -251,12 +318,12 @@ public class BalanceService {
 						request.categoryId(), request.fileIds(), valid.website(), true, null));
 		UUID id = UUID.randomUUID();
 		Timestamp now = Timestamp.from(this.clock.instant());
-		this.jdbc.update("INSERT INTO balances (id, name, website, category_id, cut, repeat_unit, repeat_every, "
-				+ "anchor_date, low_limit, warn_days, note, start_amount, start_date, start_seq, created_by, created_at, "
-				+ "updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)", id,
-				request.name(), valid.website(), request.categoryId(), valid.cut(), request.unit(), request.every(),
-				Date.valueOf(valid.anchor()), valid.lowLimit(), valid.warnDays(), valid.note(), start,
-				Date.valueOf(date), actor.getId(), now, actor.getId(), now);
+		this.jdbc.update("INSERT INTO balances (id, name, website, category_id, low_limit, warn_days, note, "
+				+ "start_amount, start_date, start_seq, created_by, created_at, updated_by, updated_at) "
+				+ "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)", id, request.name(), valid.website(),
+				request.categoryId(), valid.lowLimit(), valid.warnDays(), valid.note(), start, Date.valueOf(date),
+				actor.getId(), now, actor.getId(), now);
+		saveCuts(id, List.of(), valid.cuts());
 		event(id, "CREATED", date, start, null, start, expense.id(), actor.getId());
 		this.logos.prefetch(valid.website());
 		checkAlerts(id);
@@ -264,9 +331,11 @@ public class BalanceService {
 	}
 
 	/**
-	 * Full replace (the amount is changed with fix, not here). When the cut, how often or
-	 * the next cut changes, the guess of today becomes the new start (so the past is not
-	 * counted again with the new numbers).
+	 * Full replace (the amount is changed with fix, not here). The cuts sent replace the
+	 * cuts: one with the id of a cut keeps it (and its series), one without an id is new.
+	 * When a cut is added, removed, or its amount, how often or next cut changes (not only
+	 * its label), the guess of today becomes the new start (so the past is not counted again
+	 * with the new numbers).
 	 * @throws ApiException 404 {@code balance_not_found}, 400 {@code validation_error}
 	 */
 	@Transactional
@@ -277,21 +346,60 @@ public class BalanceService {
 		Valid valid = check(request, row, today);
 		BigDecimal start = row.startAmount();
 		LocalDate startDate = row.startDate();
-		boolean planChanged = !row.unit().equals(request.unit()) || row.every() != request.every()
-				|| row.cut().compareTo(valid.cut()) != 0 || !row.anchor().equals(valid.anchor());
-		if (planChanged && today.isAfter(row.startDate())) {
-			start = row.math().guess(row.startAmount(), row.startDate(), row.cut(), today);
+		if (planChanged(row.cuts(), valid.cuts()) && today.isAfter(row.startDate())) {
+			start = row.schedule().guess(row.startAmount(), row.startDate(), today);
 			startDate = today;
 		}
-		this.jdbc.update("UPDATE balances SET name = ?, website = ?, category_id = ?, cut = ?, repeat_unit = ?, "
-				+ "repeat_every = ?, anchor_date = ?, low_limit = ?, warn_days = ?, note = ?, start_amount = ?, "
-				+ "start_date = ?, updated_by = ?, updated_at = ? WHERE id = ?", request.name(), valid.website(),
-				request.categoryId(), valid.cut(), request.unit(), request.every(), Date.valueOf(valid.anchor()),
-				valid.lowLimit(), valid.warnDays(), valid.note(), start, Date.valueOf(startDate), actor.getId(),
-				Timestamp.from(this.clock.instant()), id);
+		this.jdbc.update("UPDATE balances SET name = ?, website = ?, category_id = ?, low_limit = ?, warn_days = ?, "
+				+ "note = ?, start_amount = ?, start_date = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+				request.name(), valid.website(), request.categoryId(), valid.lowLimit(), valid.warnDays(), valid.note(),
+				start, Date.valueOf(startDate), actor.getId(), Timestamp.from(this.clock.instant()), id);
+		saveCuts(id, row.cuts(), valid.cuts());
 		this.logos.prefetch(valid.website());
 		checkAlerts(id);
 		return get(principal, id);
+	}
+
+	/** True when the series changed: a cut added or removed, or a new amount, how often or anchor. */
+	private static boolean planChanged(List<CutRow> old, List<CutRow> now) {
+		if (old.size() != now.size()) {
+			return true;
+		}
+		Map<UUID, CutRow> byId = new HashMap<>();
+		old.forEach((c) -> byId.put(c.id(), c));
+		for (CutRow c : now) {
+			CutRow before = byId.get(c.id());
+			if (before == null || before.amount().compareTo(c.amount()) != 0 || !before.unit().equals(c.unit())
+					|| before.every() != c.every() || !before.anchor().equals(c.anchor())) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/** Saves the cuts of a balance: updates the kept ones, adds the new ones, removes the others. */
+	private void saveCuts(UUID balanceId, List<CutRow> old, List<CutRow> now) {
+		Set<UUID> kept = new HashSet<>();
+		Set<UUID> oldIds = new HashSet<>();
+		old.forEach((c) -> oldIds.add(c.id()));
+		for (CutRow c : now) {
+			kept.add(c.id());
+			if (oldIds.contains(c.id())) {
+				this.jdbc.update("UPDATE balance_cuts SET position = ?, label = ?, amount = ?, repeat_unit = ?, "
+						+ "repeat_every = ?, anchor_date = ? WHERE id = ?", c.position(), c.label(), c.amount(), c.unit(),
+						c.every(), Date.valueOf(c.anchor()), c.id());
+			}
+			else {
+				this.jdbc.update("INSERT INTO balance_cuts (id, balance_id, position, label, amount, repeat_unit, "
+						+ "repeat_every, anchor_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", c.id(), balanceId, c.position(),
+						c.label(), c.amount(), c.unit(), c.every(), Date.valueOf(c.anchor()));
+			}
+		}
+		for (CutRow c : old) {
+			if (!kept.contains(c.id())) {
+				this.jdbc.update("DELETE FROM balance_cuts WHERE id = ?", c.id());
+			}
+		}
 	}
 
 	/**
@@ -308,8 +416,8 @@ public class BalanceService {
 		this.jdbc.update("DELETE FROM notifications WHERE dedupe_key LIKE ?", "balance:" + id + ":%");
 		this.jdbc.update("UPDATE balances SET deleted_at = ?, deleted_by = ? WHERE id = ? AND deleted_at IS NULL",
 				Timestamp.from(this.clock.instant()), actor.getId(), id);
-		event(id, "DELETED", today, null, row.math().guess(row.startAmount(), row.startDate(), row.cut(), today), null,
-				null, actor.getId());
+		event(id, "DELETED", today, null, row.schedule().guess(row.startAmount(), row.startDate(), today), null, null,
+				actor.getId());
 	}
 
 	// ---- the trash (OWNER) ----
@@ -318,9 +426,9 @@ public class BalanceService {
 	@Transactional(readOnly = true)
 	public List<Balance> trashList(AuthUser principal) {
 		User owner = this.actors.owner(principal);
-		List<Row> rows = this.jdbc.query(
+		List<Row> rows = withCuts(this.jdbc.query(
 				"SELECT " + COLUMNS + " FROM balances WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC, id",
-				BalanceService::map);
+				BalanceService::map));
 		Views views = views(rows, owner);
 		return rows.stream().map(views::balance).toList();
 	}
@@ -337,8 +445,8 @@ public class BalanceService {
 		if (row.deletedAt() != null) {
 			LocalDate today = today();
 			this.jdbc.update("UPDATE balances SET deleted_at = NULL, deleted_by = NULL WHERE id = ?", id);
-			event(id, "RESTORED", today, null, row.math().guess(row.startAmount(), row.startDate(), row.cut(), today),
-					null, null, owner.getId());
+			event(id, "RESTORED", today, null, row.schedule().guess(row.startAmount(), row.startDate(), today), null,
+					null, owner.getId());
 			checkAlerts(id);
 		}
 		return get(principal, id);
@@ -363,7 +471,7 @@ public class BalanceService {
 		TransactionResponse expense = this.transactions.create(principal,
 				new TransactionRequest("EXPENSE", Totals.money(amount), date.toString(), row.name() + " recharge",
 						row.categoryId(), request.fileIds(), row.website(), true, null));
-		BigDecimal before = row.math().guess(row.startAmount(), row.startDate(), row.cut(), date);
+		BigDecimal before = row.schedule().guess(row.startAmount(), row.startDate(), date);
 		BigDecimal after = before.add(amount);
 		if (after.compareTo(Money.MAX) > 0) {
 			throw invalid("amount: the balance would be too big");
@@ -388,7 +496,7 @@ public class BalanceService {
 		Row row = row(id, true);
 		BigDecimal amount = moneyOrZero("amount", request.amount());
 		LocalDate today = today();
-		BigDecimal before = row.math().guess(row.startAmount(), row.startDate(), row.cut(), today);
+		BigDecimal before = row.schedule().guess(row.startAmount(), row.startDate(), today);
 		newStart(row, amount, today, actor);
 		event(id, "FIX", today, amount, before, amount, null, actor.getId());
 		checkAlerts(id);
@@ -436,8 +544,8 @@ public class BalanceService {
 	 * @return how many alerts were added (all people)
 	 */
 	int checkAlerts(UUID id) {
-		Row row = this.jdbc
-			.query("SELECT " + COLUMNS + " FROM balances WHERE id = ? AND deleted_at IS NULL", BalanceService::map, id)
+		Row row = withCuts(this.jdbc.query("SELECT " + COLUMNS + " FROM balances WHERE id = ? AND deleted_at IS NULL",
+				BalanceService::map, id))
 			.stream()
 			.findFirst()
 			.orElse(null);
@@ -478,29 +586,23 @@ public class BalanceService {
 	}
 
 	static State state(Row row, LocalDate today) {
-		BalanceMath math = row.math();
-		BigDecimal guess = math.guess(row.startAmount(), row.startDate(), row.cut(), today);
-		LocalDate empty = math.emptyDate(row.startAmount(), row.startDate(), row.cut());
+		BalanceSchedule schedule = row.schedule();
+		BigDecimal guess = schedule.guess(row.startAmount(), row.startDate(), today);
+		LocalDate empty = schedule.emptyDate(row.startAmount(), row.startDate());
 		LocalDate low = (row.lowLimit() != null)
-				? math.belowLimitDate(row.startAmount(), row.startDate(), row.cut(), row.lowLimit()) : null;
+				? schedule.belowLimitDate(row.startAmount(), row.startDate(), row.lowLimit()) : null;
 		Long daysLeft = (empty != null) ? ChronoUnit.DAYS.between(today, empty) : null;
 		int percent = (row.startAmount().signum() > 0) ? guess.multiply(BigDecimal.valueOf(100))
 			.divide(row.startAmount(), 0, java.math.RoundingMode.HALF_UP)
 			.intValue() : 0;
-		return new State(guess, empty, low, daysLeft, math.nextCutAfter(today), math.perMonth(row.cut()), percent,
-				BalanceMath.urgency(guess, row.cut(), row.lowLimit(), empty, row.warnDays(), today));
+		BigDecimal nextCutAmount = schedule.nextCutAmount(today);
+		return new State(guess, empty, low, daysLeft, schedule.nextCutAfter(today), nextCutAmount,
+				schedule.perMonth(), percent,
+				BalanceMath.urgency(guess, nextCutAmount, row.lowLimit(), empty, row.warnDays(), today));
 	}
 
 	private Valid check(BalanceRequest request, Row existing, LocalDate today) {
-		BigDecimal cut = Money.parse("cut", request.cut());
-		if (BalanceMath.TIMES_A_MONTH.equals(request.unit())) {
-			if (request.every() < 1 || request.every() > 31) {
-				throw invalid("every: TIMES_A_MONTH must be 1 to 31");
-			}
-		}
-		else {
-			Recurrence.check(request.unit(), request.every());
-		}
+		List<CutRow> cuts = checkCuts(request.cuts(), (existing != null) ? existing.cuts() : List.of(), today);
 		Category category = this.categories.findById(request.categoryId())
 			.orElseThrow(() -> invalid("categoryId: unknown category"));
 		boolean keepsOld = existing != null && existing.categoryId().equals(category.getId());
@@ -510,38 +612,92 @@ public class BalanceService {
 		CategoryKinds.checkFits(category.getKind(), "EXPENSE");
 		BigDecimal lowLimit = (request.lowLimit() != null && !request.lowLimit().isBlank())
 				? moneyOrZero("lowLimit", request.lowLimit()) : null;
-		if (lowLimit != null && lowLimit.compareTo(cut) < 0) {
-			throw invalid("lowLimit: must be at least the cut");
+		BigDecimal biggest = cuts.stream().map(CutRow::amount).max(BigDecimal::compareTo).orElseThrow();
+		if (lowLimit != null && lowLimit.compareTo(biggest) < 0) {
+			throw invalid("lowLimit: must be at least the biggest cut");
 		}
 		int warnDays = (request.warnDays() != null) ? request.warnDays() : 7;
 		if (warnDays < 0 || warnDays > 365) {
 			throw invalid("warnDays: must be 0 to 365");
 		}
 		String note = (request.note() != null && !request.note().isBlank()) ? request.note().strip() : null;
-		return new Valid(cut, Websites.normalize(request.website()), anchor(request, existing, today), lowLimit,
-				warnDays, note);
+		return new Valid(cuts, Websites.normalize(request.website()), lowLimit, warnDays, note);
 	}
 
 	/**
-	 * The first cut date of the series. Empty = keep the series (edit, same how often) or
-	 * one step after today. When the date sent is the next cut the series already has,
-	 * the series is kept (no drift).
+	 * The cuts sent, checked, in the order sent. An id must be one of this balance's cuts
+	 * (edit), once; no id = a new cut.
 	 */
-	private static LocalDate anchor(BalanceRequest request, Row existing, LocalDate today) {
+	private static List<CutRow> checkCuts(List<CutRequest> requests, List<CutRow> existing, LocalDate today) {
+		if (requests == null || requests.isEmpty() || requests.size() > MAX_CUTS) {
+			throw invalid("cuts: must have 1 to " + MAX_CUTS + " cuts");
+		}
+		Map<UUID, CutRow> byId = new HashMap<>();
+		existing.forEach((c) -> byId.put(c.id(), c));
+		Set<UUID> seen = new HashSet<>();
+		List<CutRow> cuts = new ArrayList<>();
+		for (int i = 0; i < requests.size(); i++) {
+			CutRequest request = requests.get(i);
+			String field = "cuts[" + i + "].";
+			if (request == null) {
+				throw invalid("cuts[" + i + "]: must not be null");
+			}
+			CutRow old = null;
+			if (request.id() != null) {
+				old = byId.get(request.id());
+				if (old == null) {
+					throw invalid(field + "id: not a cut of this balance");
+				}
+				if (!seen.add(request.id())) {
+					throw invalid(field + "id: sent twice");
+				}
+			}
+			BigDecimal amount = Money.parse(field + "amount", request.amount());
+			if (BalanceMath.TIMES_A_MONTH.equals(request.unit())) {
+				if (request.every() < 1 || request.every() > 31) {
+					throw invalid(field + "every: TIMES_A_MONTH must be 1 to 31");
+				}
+			}
+			else if (request.every() < 1 || request.every() > Recurrence.maxEvery(request.unit())) {
+				throw invalid(field + "every: for " + request.unit() + " must be 1 to "
+						+ Recurrence.maxEvery(request.unit()));
+			}
+			if (request.label() != null && request.label().length() > LABEL_MAX) {
+				throw invalid(field + "label: must be at most " + LABEL_MAX + " characters");
+			}
+			LocalDate anchor = anchor(request, old, today, field);
+			cuts.add(new CutRow((old != null) ? old.id() : UUID.randomUUID(), i, request.label(), amount,
+					request.unit(), request.every(), anchor));
+		}
+		return cuts;
+	}
+
+	/**
+	 * The first cut date of a cut's series. Empty = keep the series (edit, same cut and how
+	 * often) or one step after today. When the date sent is the next cut the series already
+	 * has, the series is kept (no drift).
+	 */
+	private static LocalDate anchor(CutRequest request, CutRow existing, LocalDate today, String field) {
 		boolean sameRepeat = existing != null && existing.unit().equals(request.unit())
 				&& existing.every() == request.every();
 		if (request.nextCut() == null || request.nextCut().isBlank()) {
 			return sameRepeat ? existing.anchor() : BalanceMath.oneStepAfter(request.unit(), request.every(), today);
 		}
-		LocalDate next = Recurrence.parseDate(request.nextCut());
+		LocalDate next;
+		try {
+			next = Recurrence.parseDate(request.nextCut());
+		}
+		catch (ApiException ex) {
+			throw invalid(field + "nextCut: must be a real date like 2026-03-31");
+		}
 		if (sameRepeat && (next.equals(existing.anchor()) || next.equals(existing.math().nextCutAfter(today)))) {
 			return existing.anchor();
 		}
 		if (!next.isAfter(today)) {
-			throw invalid("nextCut: must be after today");
+			throw invalid(field + "nextCut: must be after today");
 		}
 		if (next.isAfter(today.plusYears(5))) {
-			throw invalid("nextCut: must be within 5 years");
+			throw invalid(field + "nextCut: must be within 5 years");
 		}
 		return next;
 	}
@@ -565,8 +721,9 @@ public class BalanceService {
 
 	/** A balance, in the trash or not. @throws ApiException 404 {@code balance_not_found} */
 	private Row anyRow(UUID id, boolean lock) {
-		return this.jdbc.query("SELECT " + COLUMNS + " FROM balances WHERE id = ?" + (lock ? " FOR UPDATE" : ""),
-				BalanceService::map, id)
+		return withCuts(this.jdbc.query(
+				"SELECT " + COLUMNS + " FROM balances WHERE id = ?" + (lock ? " FOR UPDATE" : ""), BalanceService::map,
+				id))
 			.stream()
 			.findFirst()
 			.orElseThrow(BalanceService::notFound);
@@ -610,14 +767,33 @@ public class BalanceService {
 
 	private static Row map(ResultSet rs, int rowNum) throws SQLException {
 		return new Row(rs.getObject("id", UUID.class), rs.getString("name"), rs.getString("website"),
-				rs.getObject("category_id", UUID.class), rs.getBigDecimal("cut"), rs.getString("repeat_unit"),
-				rs.getInt("repeat_every"), rs.getDate("anchor_date").toLocalDate(), rs.getBigDecimal("low_limit"),
-				rs.getInt("warn_days"), rs.getString("note"), rs.getBigDecimal("start_amount"),
-				rs.getDate("start_date").toLocalDate(), rs.getInt("start_seq"), rs.getObject("created_by", UUID.class),
-				rs.getTimestamp("created_at").toInstant(), rs.getObject("updated_by", UUID.class),
-				rs.getTimestamp("updated_at").toInstant(),
+				rs.getObject("category_id", UUID.class), rs.getBigDecimal("low_limit"), rs.getInt("warn_days"),
+				rs.getString("note"), rs.getBigDecimal("start_amount"), rs.getDate("start_date").toLocalDate(),
+				rs.getInt("start_seq"), rs.getObject("created_by", UUID.class), rs.getTimestamp("created_at").toInstant(),
+				rs.getObject("updated_by", UUID.class), rs.getTimestamp("updated_at").toInstant(),
 				(rs.getTimestamp("deleted_at") != null) ? rs.getTimestamp("deleted_at").toInstant() : null,
-				rs.getObject("deleted_by", UUID.class));
+				rs.getObject("deleted_by", UUID.class), List.of());
+	}
+
+	private static CutRow mapCut(ResultSet rs) throws SQLException {
+		return new CutRow(rs.getObject("id", UUID.class), rs.getInt("position"), rs.getString("label"),
+				rs.getBigDecimal("amount"), rs.getString("repeat_unit"), rs.getInt("repeat_every"),
+				rs.getDate("anchor_date").toLocalDate());
+	}
+
+	/** The rows with their cuts (in their order), loaded at once. */
+	private List<Row> withCuts(List<Row> rows) {
+		if (rows.isEmpty()) {
+			return rows;
+		}
+		Map<UUID, List<CutRow>> byBalance = new HashMap<>();
+		Object[] ids = rows.stream().map(Row::id).toArray();
+		this.jdbc.query("SELECT " + CUT_COLUMNS + " FROM balance_cuts WHERE balance_id IN ("
+				+ String.join(", ", Collections.nCopies(ids.length, "?")) + ") ORDER BY position, id", (rs) -> {
+					byBalance.computeIfAbsent(rs.getObject("balance_id", UUID.class), (k) -> new ArrayList<>())
+						.add(mapCut(rs));
+				}, ids);
+		return rows.stream().map((row) -> row.withCuts(byBalance.getOrDefault(row.id(), List.of()))).toList();
 	}
 
 	private static final Map<String, Integer> URGENCY_ORDER = Map.of("RED", 0, "AMBER", 1, "GREEN", 2);
@@ -628,10 +804,25 @@ public class BalanceService {
 		.thenComparing(Balance::emptyDate, Comparator.nullsLast(Comparator.naturalOrder()))
 		.thenComparing(Balance::name, String.CASE_INSENSITIVE_ORDER);
 
-	record Row(UUID id, String name, String website, UUID categoryId, BigDecimal cut, String unit, int every,
-			LocalDate anchor, BigDecimal lowLimit, int warnDays, String note, BigDecimal startAmount,
-			LocalDate startDate, int startSeq, UUID createdBy, Instant createdAt, UUID updatedBy, Instant updatedAt,
-			Instant deletedAt, UUID deletedBy) {
+	record Row(UUID id, String name, String website, UUID categoryId, BigDecimal lowLimit, int warnDays, String note,
+			BigDecimal startAmount, LocalDate startDate, int startSeq, UUID createdBy, Instant createdAt,
+			UUID updatedBy, Instant updatedAt, Instant deletedAt, UUID deletedBy, List<CutRow> cuts) {
+
+		Row withCuts(List<CutRow> list) {
+			return new Row(this.id, this.name, this.website, this.categoryId, this.lowLimit, this.warnDays, this.note,
+					this.startAmount, this.startDate, this.startSeq, this.createdBy, this.createdAt, this.updatedBy,
+					this.updatedAt, this.deletedAt, this.deletedBy, List.copyOf(list));
+		}
+
+		BalanceSchedule schedule() {
+			return new BalanceSchedule(
+					this.cuts.stream().map((c) -> new BalanceSchedule.Cut(c.math(), c.amount())).toList());
+		}
+
+	}
+
+	/** One cut of a balance (a row of balance_cuts). */
+	record CutRow(UUID id, int position, String label, BigDecimal amount, String unit, int every, LocalDate anchor) {
 
 		BalanceMath math() {
 			return new BalanceMath(this.unit, this.every, this.anchor);
@@ -640,15 +831,14 @@ public class BalanceService {
 	}
 
 	record State(BigDecimal guess, LocalDate emptyDate, LocalDate belowLimitDate, Long daysLeft, LocalDate nextCut,
-			BigDecimal perMonth, int percent, String urgency) {
+			BigDecimal nextCutAmount, BigDecimal perMonth, int percent, String urgency) {
 	}
 
 	private record EventRow(String kind, LocalDate date, BigDecimal amount, BigDecimal guessBefore,
 			BigDecimal startAfter, UUID transactionId, UUID userId) {
 	}
 
-	private record Valid(BigDecimal cut, String website, LocalDate anchor, BigDecimal lowLimit, int warnDays,
-			String note) {
+	private record Valid(List<CutRow> cuts, String website, BigDecimal lowLimit, int warnDays, String note) {
 	}
 
 	private record Views(Map<UUID, Category> categories, Map<String, List<String>> logoUrls, Map<UUID, User> people,
@@ -678,10 +868,23 @@ public class BalanceService {
 					(u != null) ? u.avatarSeed() : Avatars.seed(id, null));
 		}
 
+		/** The cuts, soonest next cut first (same day: the order they were typed in). */
+		List<Cut> cuts(Row row) {
+			List<Cut> cuts = new ArrayList<>();
+			List<CutRow> sorted = new ArrayList<>(row.cuts());
+			sorted.sort(Comparator.comparing((CutRow c) -> c.math().nextCutAfter(this.today))
+				.thenComparingInt(CutRow::position));
+			for (CutRow c : sorted) {
+				cuts.add(new Cut(c.id(), c.label(), Totals.money(c.amount()), c.unit(), c.every(),
+						c.math().nextCutAfter(this.today)));
+			}
+			return cuts;
+		}
+
 		Balance balance(Row row) {
 			State s = state(row, this.today);
-			return new Balance(row.id(), row.name(), row.website(), logoUrls(row), category(row),
-					Totals.money(row.cut()), row.unit(), row.every(), s.nextCut(),
+			return new Balance(row.id(), row.name(), row.website(), logoUrls(row), category(row), cuts(row), s.nextCut(),
+					Totals.money(s.nextCutAmount()), Totals.money(row.schedule().biggest()),
 					(row.lowLimit() != null) ? Totals.money(row.lowLimit()) : null, row.warnDays(), row.note(),
 					Totals.money(row.startAmount()), row.startDate(), Totals.money(s.guess()), s.percent(),
 					Totals.money(s.perMonth()), s.emptyDate(), s.daysLeft(), s.guess().signum() <= 0,

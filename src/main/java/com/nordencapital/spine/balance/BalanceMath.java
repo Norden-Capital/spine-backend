@@ -6,7 +6,8 @@ import java.time.LocalDate;
 import java.time.temporal.ChronoUnit;
 
 /**
- * The guess of a balance (no database). Cut dates are the series {@code anchor + k steps}
+ * One cut series of a balance (no database; see {@link BalanceSchedule} for all the cuts
+ * together). Cut dates are the series {@code anchor + k steps}
  * (k = 0, 1, 2...): every N days / weeks / months / years from the anchor, or "N times a
  * month" spread evenly (anchor + round(k × 30.44 / N) days). The start amount is the
  * balance at the END of the start date, so only the cut dates after it count.
@@ -85,45 +86,6 @@ record BalanceMath(String unit, int every, LocalDate anchor) {
 		return cut(firstAfter(date));
 	}
 
-	/** The n-th cut date (n = 1, 2...) after {@code date}, or null if too far away. */
-	LocalDate nthCutAfter(LocalDate date, long n) {
-		long index = firstAfter(date) + n - 1;
-		return (n < 1 || index >= MAX_CUTS) ? null : cut(index);
-	}
-
-	/** Guessed balance on {@code date}: start − cuts × cut, never below 0. */
-	static BigDecimal guess(BigDecimal start, BigDecimal cut, long cuts) {
-		BigDecimal left = start.subtract(cut.multiply(BigDecimal.valueOf(cuts)));
-		return (left.signum() < 0) ? BigDecimal.ZERO.setScale(2) : left.setScale(2);
-	}
-
-	BigDecimal guess(BigDecimal start, LocalDate startDate, BigDecimal cut, LocalDate date) {
-		return guess(start, cut, cutsBetween(startDate, date));
-	}
-
-	/**
-	 * The cut date that takes the guess to $0: the start date itself when the start is 0,
-	 * else the ceil(start / cut)-th cut after it (null if too far away).
-	 */
-	LocalDate emptyDate(BigDecimal start, LocalDate startDate, BigDecimal cut) {
-		if (start.signum() <= 0) {
-			return startDate;
-		}
-		return nthCutAfter(startDate, start.divide(cut, 0, RoundingMode.CEILING).longValueExact());
-	}
-
-	/**
-	 * The first date the guess is under the limit: the start date when it already is,
-	 * else the (floor((start − limit) / cut) + 1)-th cut after it.
-	 */
-	LocalDate belowLimitDate(BigDecimal start, LocalDate startDate, BigDecimal cut, BigDecimal limit) {
-		if (start.compareTo(limit) < 0) {
-			return startDate;
-		}
-		long n = start.subtract(limit).divide(cut, 0, RoundingMode.FLOOR).longValueExact() + 1;
-		return nthCutAfter(startDate, n);
-	}
-
 	/**
 	 * Cost a month: every N days × 30.44 / N, every N weeks × 4.35 / N, every N months / N,
 	 * every N years / (12 N), N times a month × N. Rounded to cents.
@@ -143,7 +105,8 @@ record BalanceMath(String unit, int every, LocalDate anchor) {
 
 	/**
 	 * RED: empty, or under the low limit. AMBER: empty within the warn days, or the next
-	 * cut takes it under the limit. GREEN: OK.
+	 * cut date takes it under the limit. GREEN: OK.
+	 * @param cut the money taken on the next cut date (all cuts of that day)
 	 */
 	static String urgency(BigDecimal guess, BigDecimal cut, BigDecimal limit, LocalDate emptyDate, int warnDays,
 			LocalDate today) {

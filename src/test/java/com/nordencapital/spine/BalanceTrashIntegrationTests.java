@@ -146,8 +146,10 @@ class BalanceTrashIntegrationTests extends IntegrationTestBase {
 	}
 
 	private void startedAgo(String name, int days) {
-		this.jdbc.update("UPDATE balances SET start_date = ?, anchor_date = ?, start_amount = 80 WHERE name = ?",
-				TODAY.minusDays(days), TODAY.minusDays(days - 1), name);
+		this.jdbc.update("UPDATE balances SET start_date = ?, start_amount = 80 WHERE name = ?", TODAY.minusDays(days),
+				name);
+		this.jdbc.update("UPDATE balance_cuts SET anchor_date = ? WHERE balance_id = (SELECT id FROM balances "
+				+ "WHERE name = ?)", TODAY.minusDays(days - 1), name);
 		this.jdbc.update("UPDATE balance_events SET event_date = ? WHERE balance_id = (SELECT id FROM balances "
 				+ "WHERE name = ?)", TODAY.minusDays(days), name);
 	}
@@ -156,8 +158,9 @@ class BalanceTrashIntegrationTests extends IntegrationTestBase {
 	private String body(Client client, String name) {
 		String food = this.jdbc.queryForObject("SELECT id::text FROM categories WHERE name = 'Food'", String.class);
 		String file = FilesIntegrationTests.uploadedId(client.upload("r.pdf", "application/pdf", TestFiles.PDF));
-		return "{\"name\":\"" + name + "\",\"website\":null,\"categoryId\":\"" + food + "\",\"cut\":\"6.40\","
-				+ "\"unit\":\"DAY\",\"every\":1,\"startAmount\":\"80\",\"lowLimit\":\"25\",\"warnDays\":7,"
+		return "{\"name\":\"" + name + "\",\"website\":null,\"categoryId\":\"" + food + "\","
+				+ "\"cuts\":[{\"amount\":\"6.40\",\"unit\":\"DAY\",\"every\":1}],\"startAmount\":\"80\","
+				+ "\"lowLimit\":\"25\",\"warnDays\":7,"
 				+ "\"fileIds\":[\"" + file + "\"]}";
 	}
 

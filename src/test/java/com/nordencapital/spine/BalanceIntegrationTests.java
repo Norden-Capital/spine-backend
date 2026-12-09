@@ -1,12 +1,17 @@
 package com.nordencapital.spine;
 
+import java.nio.charset.StandardCharsets;
+import java.sql.ResultSet;
+import java.sql.Statement;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.List;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.test.web.servlet.assertj.MvcTestResult;
 
 import com.nordencapital.spine.IntegrationTestBase.Client;
@@ -123,6 +128,7 @@ class BalanceIntegrationTests extends IntegrationTestBase {
 				body(e, "Low", "DAY", 1, null).replace("\"lowLimit\":\"25\"", "\"lowLimit\":\"6.39\""));
 		assertThat(belowCut).hasStatus(HttpStatus.BAD_REQUEST);
 		assertThat(belowCut).bodyJson().extractingPath("$.error").isEqualTo("validation_error");
+		assertThat(belowCut).bodyJson().extractingPath("$.message").isEqualTo("lowLimit: must be at least the biggest cut");
 		MvcTestResult equalCut = e.post("/api/balances",
 				body(e, "Equal", "DAY", 1, null).replace("\"lowLimit\":\"25\"", "\"lowLimit\":\"6.40\""));
 		assertThat(equalCut).hasStatus(HttpStatus.CREATED);
@@ -371,9 +377,227 @@ class BalanceIntegrationTests extends IntegrationTestBase {
 		assertThat(alerts(boss, BalanceService.BALANCE_EMPTY)).isEqualTo(1);
 	}
 
+	@Test
+	void severalCutsAreAllTakenAway() throws Exception {
+		activeUser("emp@example.com", Role.MEMBER);
+		Client e = loggedIn("emp@example.com");
+		// Contabo: $33.04, three monthly cuts on different days.
+		String cuts = "[{\"label\":\"  Cloud VPS 4 MP + Location \",\"amount\":\"10.90\",\"unit\":\"MONTH\","
+				+ "\"every\":1,\"nextCut\":\"" + TODAY.plusDays(10) + "\"},"
+				+ "{\"amount\":\"6.60\",\"unit\":\"MONTH\",\"every\":1,\"nextCut\":\"" + TODAY.plusDays(1) + "\"},"
+				+ "{\"label\":null,\"amount\":\"8.50\",\"unit\":\"MONTH\",\"every\":1,\"nextCut\":\""
+				+ TODAY.plusDays(3) + "\"}]";
+		MvcTestResult created = e.post("/api/balances", cutsBody(e, "Contabo", cuts, "10.90", "33.04"));
+		assertThat(created).hasStatus(HttpStatus.CREATED);
+		// Soonest next cut first; the label is trimmed.
+		assertThat(created).bodyJson().extractingPath("$.balance.cuts[*].amount")
+			.isEqualTo(List.of("6.60", "8.50", "10.90"));
+		assertThat(created).bodyJson().extractingPath("$.balance.cuts[2].label").isEqualTo("Cloud VPS 4 MP + Location");
+		assertThat(created).bodyJson().extractingPath("$.balance.cuts[0].label").isNull();
+		assertThat(created).bodyJson().extractingPath("$.balance.cuts[0].unit").isEqualTo("MONTH");
+		assertThat(created).bodyJson().extractingPath("$.balance.cuts[0].every").isEqualTo(1);
+		assertThat(created).bodyJson().extractingPath("$.balance.cuts[0].nextCut").isEqualTo(TODAY.plusDays(1).toString());
+		assertThat(created).bodyJson().extractingPath("$.balance.cuts[0].id").isNotNull();
+		assertThat(created).bodyJson().extractingPath("$.balance.nextCut").isEqualTo(TODAY.plusDays(1).toString());
+		assertThat(created).bodyJson().extractingPath("$.balance.nextCutAmount").isEqualTo("6.60");
+		assertThat(created).bodyJson().extractingPath("$.balance.biggestCut").isEqualTo("10.90");
+		assertThat(created).bodyJson().extractingPath("$.balance.perMonth").isEqualTo("26.00");
+		// 33.04 → 26.44 → 17.94 → 7.04 (under 10.90) → 0.44 → 0 on the 8.50 cut next month.
+		assertThat(created).bodyJson().extractingPath("$.balance.lowFrom").isEqualTo(TODAY.plusDays(10).toString());
+		assertThat(created).bodyJson().extractingPath("$.balance.emptyDate")
+			.isEqualTo(TODAY.plusDays(3).plusMonths(1).toString());
+		assertThat(this.jdbc.queryForObject("SELECT count(*) FROM balance_cuts", Integer.class)).isEqualTo(3);
+
+		// The guess after each cut date: move the start and the cuts back in time.
+		String id = id("Contabo");
+		assertThat(guessAfterMovingBack(e, id, 1)).isEqualTo("26.44");
+		assertThat(guessAfterMovingBack(e, id, 2)).isEqualTo("17.94");
+		assertThat(guessAfterMovingBack(e, id, 6)).isEqualTo("17.94");
+		assertThat(guessAfterMovingBack(e, id, 1)).isEqualTo("7.04");
+		MvcTestResult detail = e.get("/api/balances/" + id);
+		assertThat(detail).bodyJson().extractingPath("$.balance.urgency").isEqualTo("RED");
+		// One CUTS line per cut (newest first), with its label and id.
+		assertThat(detail).bodyJson().extractingPath("$.history[*].type")
+			.isEqualTo(List.of("CUTS", "CUTS", "CUTS", "CREATED"));
+		assertThat(detail).bodyJson().extractingPath("$.history[*].each")
+			.isEqualTo(java.util.Arrays.asList("10.90", "8.50", "6.60", null));
+		assertThat(detail).bodyJson().extractingPath("$.history[0].label").isEqualTo("Cloud VPS 4 MP + Location");
+		assertThat(detail).bodyJson().extractingPath("$.history[0].cutId").isNotNull();
+		assertThat(detail).bodyJson().extractingPath("$.history[0].to").isEqualTo(TODAY.toString());
+		assertThat(detail).bodyJson().extractingPath("$.history[0].total").isEqualTo("10.90");
+		assertThat(detail).bodyJson().extractingPath("$.history[1].label").isNull();
+		assertThat(detail).bodyJson().extractingPath("$.history[3].label").isNull();
+		assertThat(detail).bodyJson().extractingPath("$.history[3].cutId").isNull();
+	}
+
+	@Test
+	void lowLimitIsAtLeastTheBiggestCut() {
+		activeUser("emp@example.com", Role.MEMBER);
+		Client e = loggedIn("emp@example.com");
+		String cuts = "[{\"amount\":\"6.40\",\"unit\":\"DAY\",\"every\":1},"
+				+ "{\"amount\":\"10.90\",\"unit\":\"MONTH\",\"every\":1}]";
+		MvcTestResult below = e.post("/api/balances", cutsBody(e, "Below", cuts, "10.89", "80"));
+		assertThat(below).hasStatus(HttpStatus.BAD_REQUEST);
+		assertThat(below).bodyJson().extractingPath("$.error").isEqualTo("validation_error");
+		assertThat(below).bodyJson().extractingPath("$.message").isEqualTo("lowLimit: must be at least the biggest cut");
+		MvcTestResult equal = e.post("/api/balances", cutsBody(e, "Equal", cuts, "10.90", "80"));
+		assertThat(equal).hasStatus(HttpStatus.CREATED);
+		assertThat(equal).bodyJson().extractingPath("$.balance.lowLimit").isEqualTo("10.90");
+	}
+
+	@Test
+	void editKeepsTheSeriesOfAnUnchangedCut() {
+		activeUser("emp@example.com", Role.MEMBER);
+		Client e = loggedIn("emp@example.com");
+		e.post("/api/balances", body(e, "Twilio", "DAY", 1, null));
+		String id = id();
+		startedAgo("Twilio", 6, "80.00");
+		String cutId = this.jdbc.queryForObject("SELECT id::text FROM balance_cuts", String.class);
+
+		// Same cut (by id), only a new label: the series and the start point stay.
+		String same = "[{\"id\":\"" + cutId + "\",\"label\":\"SMS\",\"amount\":\"6.40\",\"unit\":\"DAY\","
+				+ "\"every\":1,\"nextCut\":null}]";
+		MvcTestResult kept = e.put("/api/balances/" + id, cutsBody(e, "Twilio", same, "25", "80"));
+		assertThat(kept).hasStatusOk();
+		assertThat(kept).bodyJson().extractingPath("$.balance.cuts[0].id").isEqualTo(cutId);
+		assertThat(kept).bodyJson().extractingPath("$.balance.cuts[0].label").isEqualTo("SMS");
+		assertThat(kept).bodyJson().extractingPath("$.balance.startAmount").isEqualTo("80.00");
+		assertThat(kept).bodyJson().extractingPath("$.balance.startDate").isEqualTo(TODAY.minusDays(6).toString());
+		assertThat(kept).bodyJson().extractingPath("$.balance.guess").isEqualTo("41.60");
+		assertThat(anchor(cutId)).isEqualTo(TODAY.minusDays(5));
+		// Sending its next cut keeps the series too.
+		String sameNext = same.replace("null}", "\"" + TODAY.plusDays(1) + "\"}");
+		assertThat(e.put("/api/balances/" + id, cutsBody(e, "Twilio", sameNext, "25", "80"))).hasStatusOk();
+		assertThat(anchor(cutId)).isEqualTo(TODAY.minusDays(5));
+
+		// A new cut is added: today's guess becomes the start; the kept cut keeps its series.
+		String added = same.replace("]", ",{\"amount\":\"1.00\",\"unit\":\"WEEK\",\"every\":1}]");
+		MvcTestResult more = e.put("/api/balances/" + id, cutsBody(e, "Twilio", added, "25", "80"));
+		assertThat(more).hasStatusOk();
+		assertThat(more).bodyJson().extractingPath("$.balance.cuts.length()").isEqualTo(2);
+		assertThat(more).bodyJson().extractingPath("$.balance.startAmount").isEqualTo("41.60");
+		assertThat(more).bodyJson().extractingPath("$.balance.startDate").isEqualTo(TODAY.toString());
+		assertThat(anchor(cutId)).isEqualTo(TODAY.minusDays(5));
+
+		// Without the id the old cut is replaced by a new one.
+		String replaced = "[{\"amount\":\"6.40\",\"unit\":\"DAY\",\"every\":1}]";
+		MvcTestResult other = e.put("/api/balances/" + id, cutsBody(e, "Twilio", replaced, "25", "80"));
+		assertThat(other).hasStatusOk();
+		assertThat(this.jdbc.queryForObject("SELECT count(*) FROM balance_cuts WHERE id = ?::uuid", Integer.class, cutId))
+			.isZero();
+		assertThat(this.jdbc.queryForObject("SELECT count(*) FROM balance_cuts", Integer.class)).isEqualTo(1);
+
+		// An id that is not one of its cuts: 400.
+		MvcTestResult unknown = e.put("/api/balances/" + id, cutsBody(e, "Twilio", same, "25", "80"));
+		assertThat(unknown).hasStatus(HttpStatus.BAD_REQUEST);
+		assertThat(unknown).bodyJson().extractingPath("$.message").isEqualTo("cuts[0].id: not a cut of this balance");
+	}
+
+	@Test
+	void oneToTenCuts() {
+		activeUser("emp@example.com", Role.MEMBER);
+		Client e = loggedIn("emp@example.com");
+		MvcTestResult none = e.post("/api/balances", cutsBody(e, "None", "[]", "", "80"));
+		assertThat(none).hasStatus(HttpStatus.BAD_REQUEST);
+		assertThat(none).bodyJson().extractingPath("$.error").isEqualTo("validation_error");
+		assertThat(none).bodyJson().extractingPath("$.message").asString().startsWith("cuts: ");
+		String one = "{\"amount\":\"1.00\",\"unit\":\"MONTH\",\"every\":1}";
+		MvcTestResult eleven = e.post("/api/balances",
+				cutsBody(e, "Eleven", "[" + String.join(",", java.util.Collections.nCopies(11, one)) + "]", "", "80"));
+		assertThat(eleven).hasStatus(HttpStatus.BAD_REQUEST);
+		assertThat(eleven).bodyJson().extractingPath("$.message").asString().startsWith("cuts: ");
+		MvcTestResult ten = e.post("/api/balances",
+				cutsBody(e, "Ten", "[" + String.join(",", java.util.Collections.nCopies(10, one)) + "]", "", "80"));
+		assertThat(ten).hasStatus(HttpStatus.CREATED);
+		assertThat(ten).bodyJson().extractingPath("$.balance.nextCutAmount").isEqualTo("10.00");
+		assertThat(ten).bodyJson().extractingPath("$.balance.perMonth").isEqualTo("10.00");
+		// Each item is checked, with its path.
+		MvcTestResult zero = e.post("/api/balances",
+				cutsBody(e, "Zero", "[" + one + ",{\"amount\":\"0\",\"unit\":\"DAY\",\"every\":1}]", "", "80"));
+		assertThat(zero).hasStatus(HttpStatus.BAD_REQUEST);
+		assertThat(zero).bodyJson().extractingPath("$.message").asString().startsWith("cuts[1].amount: ");
+		MvcTestResult noUnit = e.post("/api/balances",
+				cutsBody(e, "NoUnit", "[" + one + ",{\"amount\":\"1\",\"every\":1}]", "", "80"));
+		assertThat(noUnit).bodyJson().extractingPath("$.message").asString().startsWith("cuts[1].unit: ");
+		MvcTestResult past = e.post("/api/balances", cutsBody(e, "Past",
+				"[{\"amount\":\"1\",\"unit\":\"DAY\",\"every\":1,\"nextCut\":\"" + TODAY + "\"}]", "", "80"));
+		assertThat(past).bodyJson().extractingPath("$.message").isEqualTo("cuts[0].nextCut: must be after today");
+		MvcTestResult longLabel = e.post("/api/balances", cutsBody(e, "Long",
+				"[{\"label\":\"" + "x".repeat(61) + "\",\"amount\":\"1\",\"unit\":\"DAY\",\"every\":1}]", "", "80"));
+		assertThat(longLabel).bodyJson().extractingPath("$.message").asString().startsWith("cuts[0].label: ");
+		assertThat(count("balances")).isEqualTo(1);
+	}
+
+	/** V41 moves each balance's single cut into balance_cuts (in a scratch schema with the old table). */
+	@Test
+	void migrationMovesTheSingleCut() throws Exception {
+		String script = new ClassPathResource("db/migration/V41__balance_cuts.sql")
+			.getContentAsString(StandardCharsets.UTF_8);
+		this.jdbc.execute((ConnectionCallback<Void>) (con) -> {
+			try (Statement st = con.createStatement()) {
+				st.execute("DROP SCHEMA IF EXISTS v41_test CASCADE");
+				st.execute("CREATE SCHEMA v41_test");
+				st.execute("SET search_path TO v41_test");
+				try {
+					st.execute("CREATE TABLE balances (id UUID PRIMARY KEY, name VARCHAR(60) NOT NULL, "
+							+ "cut NUMERIC(14,2) NOT NULL, repeat_unit VARCHAR(13) NOT NULL, repeat_every INT NOT NULL, "
+							+ "anchor_date DATE NOT NULL)");
+					st.execute("INSERT INTO balances VALUES ('00000000-0000-0000-0000-000000000001', 'A', 6.40, 'DAY', 1, "
+							+ "'2026-12-10'), ('00000000-0000-0000-0000-000000000002', 'B', 10.90, 'MONTH', 1, "
+							+ "'2027-01-13')");
+					st.execute(script);
+					try (ResultSet rs = st.executeQuery("SELECT b.name, c.position, c.label, c.amount, c.repeat_unit, "
+							+ "c.repeat_every, c.anchor_date FROM balance_cuts c JOIN balances b ON b.id = c.balance_id "
+							+ "ORDER BY b.name")) {
+						List<String> rows = new java.util.ArrayList<>();
+						while (rs.next()) {
+							rows.add(rs.getString(1) + " " + rs.getInt(2) + " " + rs.getString(3) + " "
+									+ rs.getBigDecimal(4) + " " + rs.getString(5) + " " + rs.getInt(6) + " "
+									+ rs.getDate(7));
+						}
+						assertThat(rows).containsExactly("A 0 null 6.40 DAY 1 2026-12-10",
+								"B 0 null 10.90 MONTH 1 2027-01-13");
+					}
+					try (ResultSet rs = st.executeQuery("SELECT count(*) FROM information_schema.columns WHERE "
+							+ "table_schema = 'v41_test' AND table_name = 'balances' AND column_name IN "
+							+ "('cut', 'repeat_unit', 'repeat_every', 'anchor_date')")) {
+						rs.next();
+						assertThat(rs.getInt(1)).isZero();
+					}
+				}
+				finally {
+					st.execute("RESET search_path");
+					st.execute("DROP SCHEMA v41_test CASCADE");
+				}
+			}
+			return null;
+		});
+	}
+
+	/** Moves the start point and every cut back by some days; returns today's guess. */
+	private String guessAfterMovingBack(Client client, String id, int days) throws Exception {
+		this.jdbc.update("UPDATE balances SET start_date = start_date - ?", days);
+		this.jdbc.update("UPDATE balance_events SET event_date = event_date - ?", days);
+		this.jdbc.update("UPDATE balance_cuts SET anchor_date = anchor_date - ?", days);
+		return com.jayway.jsonpath.JsonPath.read(client.get("/api/balances/" + id).getResponse().getContentAsString(),
+				"$.balance.guess");
+	}
+
+	private LocalDate anchor(String cutId) {
+		return this.jdbc.queryForObject("SELECT anchor_date FROM balance_cuts WHERE id = ?::uuid", LocalDate.class, cutId);
+	}
+
+	private String cutsBody(Client client, String name, String cuts, String lowLimit, String start) {
+		return "{\"name\":\"" + name + "\",\"website\":null,\"categoryId\":\"" + food() + "\",\"cuts\":" + cuts
+				+ ",\"startAmount\":\"" + start + "\",\"lowLimit\":\"" + lowLimit + "\",\"warnDays\":7,"
+				+ "\"fileIds\":[\"" + proof(client) + "\"]}";
+	}
+
 	private void startedAgo(String name, int days, String amount) {
-		this.jdbc.update("UPDATE balances SET start_date = ?, anchor_date = ?, start_amount = ?::numeric WHERE name = ?",
-				TODAY.minusDays(days), TODAY.minusDays(days - 1), amount, name);
+		this.jdbc.update("UPDATE balances SET start_date = ?, start_amount = ?::numeric WHERE name = ?",
+				TODAY.minusDays(days), amount, name);
+		this.jdbc.update("UPDATE balance_cuts SET anchor_date = ? WHERE balance_id = (SELECT id FROM balances "
+				+ "WHERE name = ?)", TODAY.minusDays(days - 1), name);
 		this.jdbc.update("UPDATE balance_events SET event_date = ? WHERE balance_id = (SELECT id FROM balances "
 				+ "WHERE name = ?)", TODAY.minusDays(days), name);
 	}
@@ -385,9 +609,9 @@ class BalanceIntegrationTests extends IntegrationTestBase {
 
 	private String bodyNoProof(String name, String unit, int every, String nextCut) {
 		return "{\"name\":\"" + name + "\",\"website\":\"https://www.twilio.com/console\",\"categoryId\":\"" + food()
-				+ "\",\"cut\":\"6.40\",\"unit\":\"" + unit + "\",\"every\":" + every + ",\"startAmount\":\"80\","
-				+ "\"lowLimit\":\"25\",\"warnDays\":7" + ((nextCut != null) ? ",\"nextCut\":\"" + nextCut + "\"" : "")
-				+ "}";
+				+ "\",\"cuts\":[{\"amount\":\"6.40\",\"unit\":\"" + unit + "\",\"every\":" + every
+				+ ((nextCut != null) ? ",\"nextCut\":\"" + nextCut + "\"" : "") + "}],\"startAmount\":\"80\","
+				+ "\"lowLimit\":\"25\",\"warnDays\":7}";
 	}
 
 	private static String proof(Client client) {

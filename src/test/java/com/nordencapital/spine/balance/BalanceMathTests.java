@@ -2,13 +2,14 @@ package com.nordencapital.spine.balance;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.util.List;
 
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * The guess of a balance: cut dates for each "how often", the guess (never below 0), the
+ * The guess of a balance (one cut or several): cut dates for each "how often", the guess (never below 0), the
  * empty date, the low-limit date, the monthly cost and the urgency. No database.
  */
 class BalanceMathTests {
@@ -49,43 +50,70 @@ class BalanceMathTests {
 
 	@Test
 	void theGuessGoesDownInStepsAndNeverBelowZero() {
-		BalanceMath daily = new BalanceMath("DAY", 1, LocalDate.of(2026, 11, 9));
+		BalanceSchedule daily = one("DAY", 1, LocalDate.of(2026, 11, 9), "6.40");
 		LocalDate start = LocalDate.of(2026, 11, 8);
-		assertThat(daily.guess(money("80.00"), start, money("6.40"), SAT_14_NOV)).isEqualTo(money("41.60"));
-		assertThat(daily.guess(money("80.00"), start, money("6.40"), start)).isEqualTo(money("80.00"));
-		assertThat(daily.guess(money("80.00"), start, money("6.40"), LocalDate.of(2026, 12, 31)))
-			.isEqualTo(money("0.00"));
-		assertThat(BalanceMath.guess(money("10.00"), money("3.00"), 4)).isEqualTo(money("0.00"));
+		assertThat(daily.guess(money("80.00"), start, SAT_14_NOV)).isEqualTo(money("41.60"));
+		assertThat(daily.guess(money("80.00"), start, start)).isEqualTo(money("80.00"));
+		assertThat(daily.guess(money("80.00"), start, LocalDate.of(2026, 12, 31))).isEqualTo(money("0.00"));
 	}
 
 	@Test
 	void emptyDateIsTheCutThatReachesZero() {
-		BalanceMath daily = new BalanceMath("DAY", 1, LocalDate.of(2026, 11, 9));
 		LocalDate start = LocalDate.of(2026, 11, 8);
 		// 80 / 6.40 = 12.5: the 13th cut takes it to 0.
-		assertThat(daily.emptyDate(money("80.00"), start, money("6.40"))).isEqualTo(LocalDate.of(2026, 11, 21));
+		assertThat(one("DAY", 1, LocalDate.of(2026, 11, 9), "6.40").emptyDate(money("80.00"), start))
+			.isEqualTo(LocalDate.of(2026, 11, 21));
 		// Exactly 4 cuts.
-		assertThat(daily.emptyDate(money("24.00"), start, money("6.00"))).isEqualTo(LocalDate.of(2026, 11, 12));
+		BalanceSchedule six = one("DAY", 1, LocalDate.of(2026, 11, 9), "6.00");
+		assertThat(six.emptyDate(money("24.00"), start)).isEqualTo(LocalDate.of(2026, 11, 12));
 		// Already 0: empty since the start date.
-		assertThat(daily.emptyDate(money("0.00"), start, money("6.00"))).isEqualTo(start);
-		BalanceMath eight = new BalanceMath("TIMES_A_MONTH", 8, LocalDate.of(2026, 11, 16));
+		assertThat(six.emptyDate(money("0.00"), start)).isEqualTo(start);
 		// $84, $12 a cut: 7 cuts, the 7th is Wed 9 Dec (the mock said ~10 Dec).
-		assertThat(eight.emptyDate(money("84.00"), SAT_14_NOV, money("12.00"))).isEqualTo(LocalDate.of(2026, 12, 9));
+		assertThat(one("TIMES_A_MONTH", 8, LocalDate.of(2026, 11, 16), "12.00").emptyDate(money("84.00"), SAT_14_NOV))
+			.isEqualTo(LocalDate.of(2026, 12, 9));
 		// Too far away: null.
-		assertThat(daily.emptyDate(money("9999999999.99"), start, money("0.01"))).isNull();
+		assertThat(one("DAY", 1, LocalDate.of(2026, 11, 9), "0.01").emptyDate(money("9999999999.99"), start)).isNull();
 	}
 
 	@Test
 	void belowLimitDate() {
-		BalanceMath daily = new BalanceMath("DAY", 1, LocalDate.of(2026, 11, 9));
 		LocalDate start = LocalDate.of(2026, 11, 8);
 		// 80 - 9 × 6.40 = 22.40 < 25: the 9th cut, Tue 17 Nov.
-		assertThat(daily.belowLimitDate(money("80.00"), start, money("6.40"), money("25.00")))
+		assertThat(one("DAY", 1, LocalDate.of(2026, 11, 9), "6.40").belowLimitDate(money("80.00"), start,
+				money("25.00")))
 			.isEqualTo(LocalDate.of(2026, 11, 17));
 		// Exactly at the limit is not below it.
-		assertThat(daily.belowLimitDate(money("30.00"), start, money("5.00"), money("25.00")))
-			.isEqualTo(LocalDate.of(2026, 11, 10));
-		assertThat(daily.belowLimitDate(money("20.00"), start, money("5.00"), money("25.00"))).isEqualTo(start);
+		BalanceSchedule five = one("DAY", 1, LocalDate.of(2026, 11, 9), "5.00");
+		assertThat(five.belowLimitDate(money("30.00"), start, money("25.00"))).isEqualTo(LocalDate.of(2026, 11, 10));
+		assertThat(five.belowLimitDate(money("20.00"), start, money("25.00"))).isEqualTo(start);
+	}
+
+	/** Contabo: $33.04, monthly cuts of $10.90 on the 13th, $6.60 on the 3rd and $8.50 on the 5th. */
+	@Test
+	void severalMonthlyCutsOnDifferentDays() {
+		LocalDate start = LocalDate.of(2026, 12, 1);
+		BalanceSchedule contabo = new BalanceSchedule(List.of(cut("MONTH", 1, LocalDate.of(2026, 12, 13), "10.90"),
+				cut("MONTH", 1, LocalDate.of(2026, 12, 3), "6.60"), cut("MONTH", 1, LocalDate.of(2026, 12, 5), "8.50")));
+		BigDecimal amount = money("33.04");
+		assertThat(contabo.guess(amount, start, LocalDate.of(2026, 12, 2))).isEqualTo(money("33.04"));
+		assertThat(contabo.guess(amount, start, LocalDate.of(2026, 12, 3))).isEqualTo(money("26.44"));
+		assertThat(contabo.guess(amount, start, LocalDate.of(2026, 12, 5))).isEqualTo(money("17.94"));
+		assertThat(contabo.guess(amount, start, LocalDate.of(2026, 12, 13))).isEqualTo(money("7.04"));
+		assertThat(contabo.guess(amount, start, LocalDate.of(2027, 1, 3))).isEqualTo(money("0.44"));
+		assertThat(contabo.guess(amount, start, LocalDate.of(2027, 1, 5))).isEqualTo(money("0.00"));
+		// $0.44 left after 3 Jan: the 5 Jan cut empties it.
+		assertThat(contabo.emptyDate(amount, start)).isEqualTo(LocalDate.of(2027, 1, 5));
+		// Under $10.90 from the 13 Dec cut (7.04).
+		assertThat(contabo.belowLimitDate(amount, start, money("10.90"))).isEqualTo(LocalDate.of(2026, 12, 13));
+		assertThat(contabo.perMonth()).isEqualTo(money("26.00"));
+		assertThat(contabo.biggest()).isEqualTo(money("10.90"));
+		assertThat(contabo.nextCutAfter(LocalDate.of(2026, 12, 3))).isEqualTo(LocalDate.of(2026, 12, 5));
+		assertThat(contabo.nextCutAmount(LocalDate.of(2026, 12, 3))).isEqualTo(money("8.50"));
+		// Two cuts on the same day: the next cut amount is both.
+		BalanceSchedule sameDay = new BalanceSchedule(List.of(cut("MONTH", 1, LocalDate.of(2026, 12, 13), "10.90"),
+				cut("DAY", 1, LocalDate.of(2026, 12, 13), "1.00")));
+		assertThat(sameDay.nextCutAmount(LocalDate.of(2026, 12, 12))).isEqualTo(money("11.90"));
+		assertThat(sameDay.nextCutAmount(LocalDate.of(2026, 12, 13))).isEqualTo(money("1.00"));
 	}
 
 	@Test
@@ -124,6 +152,14 @@ class BalanceMathTests {
 		assertThat(BalanceMath.urgency(money("100.00"), money("5.00"), money("25.00"), today.plusDays(20), 7, today))
 			.isEqualTo("GREEN");
 		assertThat(BalanceMath.urgency(money("100.00"), money("5.00"), null, null, 7, today)).isEqualTo("GREEN");
+	}
+
+	private static BalanceSchedule.Cut cut(String unit, int every, LocalDate anchor, String amount) {
+		return new BalanceSchedule.Cut(new BalanceMath(unit, every, anchor), money(amount));
+	}
+
+	private static BalanceSchedule one(String unit, int every, LocalDate anchor, String amount) {
+		return new BalanceSchedule(List.of(cut(unit, every, anchor, amount)));
 	}
 
 	private static BigDecimal money(String text) {
