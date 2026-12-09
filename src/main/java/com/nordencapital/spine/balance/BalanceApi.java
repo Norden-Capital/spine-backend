@@ -89,12 +89,17 @@ public final class BalanceApi {
 			@Schema(nullable = true, description = "The next cut date, after today. Empty = one step after today "
 					+ "(edit: the series is kept)") @Pattern(regexp = "[0-9]{4}-[0-9]{2}-[0-9]{2}",
 							message = "must be like 2026-03-31") String nextCut,
-			@Schema(nullable = true, description = "Create only (required): the balance now, 0 or more. Ignored on "
-					+ "edit: use fix.") String startAmount,
+			@Schema(nullable = true, description = "Create only (required): the first top-up, more than 0. It "
+					+ "becomes a company expense \"<name> recharge\". Ignored on edit: use fix.") String startAmount,
 			@Schema(nullable = true, description = "Optional low limit, 0 or more") String lowLimit,
 			@Schema(nullable = true, description = "Warn this many days before empty (0-365, default 7)")
 			Integer warnDays,
-			@Schema(nullable = true) @Size(max = 500) String note) {
+			@Schema(nullable = true) @Size(max = 500) String note,
+			@Schema(nullable = true, description = "Create only (REQUIRED): 1 to 5 proof files you just uploaded, "
+					+ "for the first top-up expense. Ignored on edit.") List<UUID> fileIds,
+			@Schema(nullable = true, description = "Create only: the first top-up date, YYYY-MM-DD, not in the "
+					+ "future. Empty = today. Ignored on edit.") @Pattern(regexp = "[0-9]{4}-[0-9]{2}-[0-9]{2}",
+							message = "must be like 2026-03-31") String date) {
 
 		public BalanceRequest {
 			name = (name != null) ? name.strip() : null;

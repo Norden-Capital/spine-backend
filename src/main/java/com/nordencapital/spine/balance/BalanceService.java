@@ -225,16 +225,30 @@ public class BalanceService {
 
 	// ---- changes (everyone active in the company) ----
 
-	/** @throws ApiException 400 {@code validation_error} */
+	/**
+	 * The start amount is the first top-up: one company expense ("<name> recharge", the
+	 * balance's category and website, the proof files, on the top-up date), like recharge.
+	 * The start point is that date. All or nothing.
+	 * @throws ApiException 400 {@code validation_error}, {@code proof_required},
+	 * {@code future_date}
+	 */
 	@Transactional
 	public BalanceDetail create(AuthUser principal, BalanceRequest request) {
 		User actor = this.actors.active(principal);
 		LocalDate today = today();
 		Valid valid = check(request, null, today);
 		if (request.startAmount() == null) {
-			throw invalid("startAmount: the balance now is required");
+			throw invalid("startAmount: the first top-up is required");
 		}
-		BigDecimal start = moneyOrZero("startAmount", request.startAmount());
+		BigDecimal start = Money.parse("startAmount", request.startAmount());
+		LocalDate date = (request.date() != null && !request.date().isBlank()) ? Recurrence.parseDate(request.date())
+				: today;
+		if (date.isAfter(today)) {
+			throw new ApiException(HttpStatus.BAD_REQUEST, "future_date", "The date cannot be in the future");
+		}
+		TransactionResponse expense = this.transactions.create(principal,
+				new TransactionRequest("EXPENSE", Totals.money(start), date.toString(), request.name() + " recharge",
+						request.categoryId(), request.fileIds(), valid.website(), true, null));
 		UUID id = UUID.randomUUID();
 		Timestamp now = Timestamp.from(this.clock.instant());
 		this.jdbc.update("INSERT INTO balances (id, name, website, category_id, cut, repeat_unit, repeat_every, "
@@ -242,8 +256,8 @@ public class BalanceService {
 				+ "updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)", id,
 				request.name(), valid.website(), request.categoryId(), valid.cut(), request.unit(), request.every(),
 				Date.valueOf(valid.anchor()), valid.lowLimit(), valid.warnDays(), valid.note(), start,
-				Date.valueOf(today), actor.getId(), now, actor.getId(), now);
-		event(id, "CREATED", today, start, null, start, null, actor.getId());
+				Date.valueOf(date), actor.getId(), now, actor.getId(), now);
+		event(id, "CREATED", date, start, null, start, expense.id(), actor.getId());
 		this.logos.prefetch(valid.website());
 		checkAlerts(id);
 		return get(principal, id);

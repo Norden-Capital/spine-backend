@@ -36,9 +36,9 @@ class BalanceTrashIntegrationTests extends IntegrationTestBase {
 		Client e = loggedIn("emp@example.com");
 
 		// A member adds two; Twilio started 6 days ago: runs out in 7 days (an alert for everyone).
-		assertThat(e.post("/api/balances", body("Twilio"))).hasStatus(HttpStatus.CREATED);
+		assertThat(e.post("/api/balances", body(e, "Twilio"))).hasStatus(HttpStatus.CREATED);
 		String id = id("Twilio");
-		assertThat(e.post("/api/balances", body("Other"))).hasStatus(HttpStatus.CREATED);
+		assertThat(e.post("/api/balances", body(e, "Other"))).hasStatus(HttpStatus.CREATED);
 		startedAgo("Twilio", 6);
 		this.job.runAlerts();
 		assertThat(alerts(boss) + alerts(emp)).isEqualTo(2);
@@ -61,7 +61,7 @@ class BalanceTrashIntegrationTests extends IntegrationTestBase {
 		assertThat(alerts(boss) + alerts(emp)).isZero();
 
 		// No more changes while in the trash.
-		assertThat(e.put("/api/balances/" + id, body("Twilio"))).hasStatus(HttpStatus.NOT_FOUND);
+		assertThat(e.put("/api/balances/" + id, body(e, "Twilio"))).hasStatus(HttpStatus.NOT_FOUND);
 		assertThat(e.post("/api/balances/" + id + "/fix", "{\"amount\":\"5\"}")).hasStatus(HttpStatus.NOT_FOUND);
 		assertThat(e.delete("/api/balances/" + id)).hasStatus(HttpStatus.NOT_FOUND);
 		assertThat(b.delete("/api/admin/balances/" + id)).hasStatus(HttpStatus.NOT_FOUND);
@@ -125,7 +125,7 @@ class BalanceTrashIntegrationTests extends IntegrationTestBase {
 	void theOwnerDeletesWithTheAdminPathToo() {
 		activeUser("boss@example.com", Role.OWNER);
 		Client b = loggedIn("boss@example.com");
-		assertThat(b.post("/api/admin/balances", body("Twilio"))).hasStatus(HttpStatus.CREATED);
+		assertThat(b.post("/api/admin/balances", body(b, "Twilio"))).hasStatus(HttpStatus.CREATED);
 		String id = id("Twilio");
 		assertThat(b.delete("/api/admin/balances/" + id)).hasStatus(HttpStatus.NO_CONTENT);
 		assertThat(trashSize(b)).isEqualTo(1);
@@ -152,10 +152,13 @@ class BalanceTrashIntegrationTests extends IntegrationTestBase {
 				+ "WHERE name = ?)", TODAY.minusDays(days), name);
 	}
 
-	private String body(String name) {
+	/** A new proof file is uploaded each time (create needs one; edit ignores it). */
+	private String body(Client client, String name) {
 		String food = this.jdbc.queryForObject("SELECT id::text FROM categories WHERE name = 'Food'", String.class);
+		String file = FilesIntegrationTests.uploadedId(client.upload("r.pdf", "application/pdf", TestFiles.PDF));
 		return "{\"name\":\"" + name + "\",\"website\":null,\"categoryId\":\"" + food + "\",\"cut\":\"6.40\","
-				+ "\"unit\":\"DAY\",\"every\":1,\"startAmount\":\"80\",\"lowLimit\":\"25\",\"warnDays\":7}";
+				+ "\"unit\":\"DAY\",\"every\":1,\"startAmount\":\"80\",\"lowLimit\":\"25\",\"warnDays\":7,"
+				+ "\"fileIds\":[\"" + file + "\"]}";
 	}
 
 	private String id(String name) {

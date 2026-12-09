@@ -50,9 +50,10 @@ public class BalanceController {
 		return this.service.get(actor, id);
 	}
 
-	@Operation(summary = "Add a balance")
+	@Operation(summary = "Add a balance", description = "The start amount is the first top-up: one company expense "
+			+ "(with the proof), like a recharge.")
 	@ApiResponse(responseCode = "201", description = "Created")
-	@ApiResponse(responseCode = "400", description = "validation_error",
+	@ApiResponse(responseCode = "400", description = "validation_error, proof_required, future_date",
 			content = @Content(schema = @Schema(implementation = ApiError.class)))
 	@PostMapping({ "/api/balances", "/api/admin/balances" })
 	public ResponseEntity<BalanceApi.BalanceDetail> create(@AuthenticationPrincipal AuthUser actor,

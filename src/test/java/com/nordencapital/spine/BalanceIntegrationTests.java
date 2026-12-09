@@ -40,8 +40,8 @@ class BalanceIntegrationTests extends IntegrationTestBase {
 		Client e = loggedIn("emp@example.com");
 
 		// A member adds one (the admin path stays OWNER only).
-		assertThat(e.post("/api/admin/balances", body("Twilio", "DAY", 1, null))).hasStatus(HttpStatus.FORBIDDEN);
-		MvcTestResult created = e.post("/api/balances", body("Twilio", "DAY", 1, null));
+		assertThat(e.post("/api/admin/balances", body(e, "Twilio", "DAY", 1, null))).hasStatus(HttpStatus.FORBIDDEN);
+		MvcTestResult created = e.post("/api/balances", body(e, "Twilio", "DAY", 1, null));
 		assertThat(created).hasStatus(HttpStatus.CREATED);
 		assertThat(created).bodyJson().extractingPath("$.balance.name").isEqualTo("Twilio");
 		assertThat(created).bodyJson().extractingPath("$.balance.website").isEqualTo("twilio.com");
@@ -71,7 +71,7 @@ class BalanceIntegrationTests extends IntegrationTestBase {
 		}
 
 		// A member edits: 8 times a month.
-		MvcTestResult edited = e.put("/api/balances/" + id, body("Twilio SMS", "TIMES_A_MONTH", 8, null));
+		MvcTestResult edited = e.put("/api/balances/" + id, body(e, "Twilio SMS", "TIMES_A_MONTH", 8, null));
 		assertThat(edited).hasStatusOk();
 		assertThat(edited).bodyJson().extractingPath("$.balance.name").isEqualTo("Twilio SMS");
 		assertThat(edited).bodyJson().extractingPath("$.balance.perMonth").isEqualTo("51.20");
@@ -96,13 +96,17 @@ class BalanceIntegrationTests extends IntegrationTestBase {
 
 		// The owner still uses the admin paths (aliases).
 		assertThat(b.post("/api/admin/balances/" + id + "/fix", "{\"amount\":\"6\"}")).hasStatusOk();
-		assertThat(b.put("/api/admin/balances/" + id, body("Twilio SMS", "TIMES_A_MONTH", 8, null))).hasStatusOk();
+		assertThat(b.put("/api/admin/balances/" + id, body(b, "Twilio SMS", "TIMES_A_MONTH", 8, null))).hasStatusOk();
 
 		// Bad input.
-		assertThat(e.post("/api/balances", body("Bad", "TIMES_A_MONTH", 40, null))).hasStatus(HttpStatus.BAD_REQUEST);
-		assertThat(e.post("/api/balances", body("Bad", "DAY", 1, TODAY.toString()))).hasStatus(HttpStatus.BAD_REQUEST);
-		assertThat(e.post("/api/balances", body("Bad", "DAY", 1, null).replace("\"80\"", "\"-1\"")))
+		assertThat(e.post("/api/balances", body(e, "Bad", "TIMES_A_MONTH", 40, null))).hasStatus(HttpStatus.BAD_REQUEST);
+		assertThat(e.post("/api/balances", body(e, "Bad", "DAY", 1, TODAY.toString()))).hasStatus(HttpStatus.BAD_REQUEST);
+		assertThat(e.post("/api/balances", body(e, "Bad", "DAY", 1, null).replace("\"80\"", "\"-1\"")))
 			.hasStatus(HttpStatus.BAD_REQUEST);
+		// The first top-up must be more than 0.
+		MvcTestResult zero = e.post("/api/balances", body(e, "Bad", "DAY", 1, null).replace("\"80\"", "\"0\""));
+		assertThat(zero).hasStatus(HttpStatus.BAD_REQUEST);
+		assertThat(zero).bodyJson().extractingPath("$.error").isEqualTo("validation_error");
 
 		// A member deletes: it goes to the trash (see BalanceTrashIntegrationTests).
 		assertThat(e.delete("/api/balances/" + id)).hasStatus(HttpStatus.NO_CONTENT);
@@ -114,9 +118,9 @@ class BalanceIntegrationTests extends IntegrationTestBase {
 	void guessFromAPastStartAndUrgentFirst() {
 		activeUser("boss@example.com", Role.OWNER);
 		Client b = loggedIn("boss@example.com");
-		b.post("/api/admin/balances", body("Green", "DAY", 1, null));
-		b.post("/api/admin/balances", body("Amber", "DAY", 1, null));
-		b.post("/api/admin/balances", body("Red", "DAY", 1, null));
+		b.post("/api/admin/balances", body(b, "Green", "DAY", 1, null));
+		b.post("/api/admin/balances", body(b, "Amber", "DAY", 1, null));
+		b.post("/api/admin/balances", body(b, "Red", "DAY", 1, null));
 		// Started 6 days ago, first cut 5 days ago: 6 cuts (today included).
 		startedAgo("Amber", 6, "80.00");
 		startedAgo("Red", 20, "80.00");
@@ -146,10 +150,61 @@ class BalanceIntegrationTests extends IntegrationTestBase {
 	}
 
 	@Test
+	void createNeedsAProofAndAddsTheFirstTopUpExpense() {
+		activeUser("boss@example.com", Role.OWNER);
+		Client b = loggedIn("boss@example.com");
+
+		// No proof (empty or missing): 400, nothing saved.
+		MvcTestResult empty = b.post("/api/balances",
+				bodyNoProof("Twilio", "DAY", 1, null).replace("}", ",\"fileIds\":[]}"));
+		assertThat(empty).hasStatus(HttpStatus.BAD_REQUEST);
+		assertThat(empty).bodyJson().extractingPath("$.error").isEqualTo("proof_required");
+		MvcTestResult missing = b.post("/api/balances", bodyNoProof("Twilio", "DAY", 1, null));
+		assertThat(missing).bodyJson().extractingPath("$.error").isEqualTo("proof_required");
+		assertThat(count("balances") + count("balance_events") + count("transactions")).isZero();
+
+		// A date in the future: 400, nothing saved.
+		MvcTestResult future = b.post("/api/balances", body(b, "Twilio", "DAY", 1, null).replace("}",
+				",\"date\":\"" + TODAY.plusDays(1) + "\"}"));
+		assertThat(future).hasStatus(HttpStatus.BAD_REQUEST);
+		assertThat(future).bodyJson().extractingPath("$.error").isEqualTo("future_date");
+		assertThat(count("balances") + count("balance_events") + count("transactions")).isZero();
+
+		// Good: one company expense "<name> recharge" with the proof, on the top-up date; the
+		// start point is that date and CREATED links to the expense.
+		String file = proof(b);
+		LocalDate date = TODAY.minusDays(2);
+		MvcTestResult created = b.post("/api/balances", bodyNoProof("Twilio", "DAY", 1, null).replace("}",
+				",\"fileIds\":[\"" + file + "\"],\"date\":\"" + date + "\"}"));
+		assertThat(created).hasStatus(HttpStatus.CREATED);
+		assertThat(created).bodyJson().extractingPath("$.balance.startAmount").isEqualTo("80.00");
+		assertThat(created).bodyJson().extractingPath("$.balance.startDate").isEqualTo(date.toString());
+		assertThat(count("transactions")).isEqualTo(1);
+		var tx = this.jdbc.queryForMap("SELECT id, type, amount, date, description, website, category_id FROM transactions");
+		assertThat(tx.get("type")).isEqualTo("EXPENSE");
+		assertThat(tx.get("amount").toString()).isEqualTo("80.00");
+		assertThat(tx.get("date").toString()).isEqualTo(date.toString());
+		assertThat(tx.get("description")).isEqualTo("Twilio recharge");
+		assertThat(tx.get("website")).isEqualTo("twilio.com");
+		assertThat(tx.get("category_id").toString()).isEqualTo(food());
+		assertThat(this.jdbc.queryForObject("SELECT count(*) FROM files WHERE transaction_id = ? AND id = ?::uuid",
+				Integer.class, tx.get("id"), file)).isEqualTo(1);
+		assertThat(this.jdbc.queryForObject("SELECT transaction_id FROM balance_events WHERE kind = 'CREATED'",
+				java.util.UUID.class)).isEqualTo(tx.get("id"));
+		assertThat(created).bodyJson().extractingPath("$.history[-1:].type").isEqualTo(List.of("CREATED"));
+		assertThat(created).bodyJson().extractingPath("$.history[-1:].transactionId")
+			.isEqualTo(List.of(tx.get("id").toString()));
+
+		// Edit ignores fileIds and date: no new expense.
+		assertThat(b.put("/api/balances/" + id(), body(b, "Twilio", "DAY", 1, null))).hasStatusOk();
+		assertThat(count("transactions")).isEqualTo(1);
+	}
+
+	@Test
 	void rechargeNeedsAProofAndAddsOneExpense() throws Exception {
 		activeUser("boss@example.com", Role.OWNER);
 		Client b = loggedIn("boss@example.com");
-		b.post("/api/admin/balances", body("Twilio", "DAY", 1, null));
+		b.post("/api/admin/balances", body(b, "Twilio", "DAY", 1, null));
 		String id = id();
 		startedAgo("Twilio", 6, "80.00");
 
@@ -158,7 +213,8 @@ class BalanceIntegrationTests extends IntegrationTestBase {
 				"{\"amount\":\"50\",\"date\":\"" + TODAY + "\",\"fileIds\":[]}");
 		assertThat(noProof).hasStatus(HttpStatus.BAD_REQUEST);
 		assertThat(noProof).bodyJson().extractingPath("$.error").isEqualTo("proof_required");
-		assertThat(count("transactions")).isZero();
+		// Only the expense of the first top-up (create).
+		assertThat(count("transactions")).isEqualTo(1);
 		assertThat(count("balance_events")).isEqualTo(1);
 
 		String file = FilesIntegrationTests.uploadedId(b.upload("r.pdf", "application/pdf", TestFiles.PDF));
@@ -175,9 +231,10 @@ class BalanceIntegrationTests extends IntegrationTestBase {
 		assertThat(done).bodyJson().extractingPath("$.history[0].guessBefore").isEqualTo("41.60");
 		assertThat(done).bodyJson().extractingPath("$.history[0].by.name").isNotNull();
 
-		// One company expense: amount, date, category and website of the balance, the proof.
-		assertThat(count("transactions")).isEqualTo(1);
-		var tx = this.jdbc.queryForMap("SELECT id, type, amount, date, description, website, category_id FROM transactions");
+		// One more company expense: amount, date, category and website of the balance, the proof.
+		assertThat(count("transactions")).isEqualTo(2);
+		var tx = this.jdbc.queryForMap(
+				"SELECT id, type, amount, date, description, website, category_id FROM transactions WHERE amount = 50");
 		assertThat(tx.get("type")).isEqualTo("EXPENSE");
 		assertThat(tx.get("amount").toString()).isEqualTo("50.00");
 		assertThat(tx.get("date").toString()).isEqualTo(TODAY.toString());
@@ -196,7 +253,7 @@ class BalanceIntegrationTests extends IntegrationTestBase {
 		assertThat(fixed).bodyJson().extractingPath("$.balance.guess").isEqualTo("30.00");
 		assertThat(fixed).bodyJson().extractingPath("$.history[0].type").isEqualTo("FIX");
 		assertThat(fixed).bodyJson().extractingPath("$.history[0].guessBefore").isEqualTo("91.60");
-		assertThat(count("transactions")).isEqualTo(1);
+		assertThat(count("transactions")).isEqualTo(2);
 		assertThat(b.post("/api/admin/balances/" + id + "/fix", "{\"amount\":\"0\"}")).hasStatusOk();
 		assertThat(b.post("/api/admin/balances/" + id + "/fix", "{\"amount\":\"-3\"}")).hasStatus(HttpStatus.BAD_REQUEST);
 	}
@@ -209,7 +266,7 @@ class BalanceIntegrationTests extends IntegrationTestBase {
 		User gone = disabledUser("gone@example.com", Role.MEMBER);
 		Client b = loggedIn("boss@example.com");
 		Client e = loggedIn("emp@example.com");
-		b.post("/api/admin/balances", body("Twilio", "DAY", 1, null));
+		b.post("/api/admin/balances", body(b, "Twilio", "DAY", 1, null));
 		String id = id();
 		assertThat(count("notifications")).isZero();
 
@@ -268,7 +325,7 @@ class BalanceIntegrationTests extends IntegrationTestBase {
 		User newbie = invitedUser("new@example.com", Role.MEMBER);
 		Client b = loggedIn("boss@example.com");
 
-		assertThat(b.post("/api/admin/balances", body("Twilio", "DAY", 1, null))).hasStatus(HttpStatus.CREATED);
+		assertThat(b.post("/api/admin/balances", body(b, "Twilio", "DAY", 1, null))).hasStatus(HttpStatus.CREATED);
 		assertThat(b.post("/api/admin/balances/" + id() + "/fix", "{\"amount\":\"0\"}")).hasStatusOk();
 		assertThat(alerts(boss, BalanceService.BALANCE_EMPTY)).isEqualTo(1);
 		assertThat(alerts(emp, BalanceService.BALANCE_EMPTY)).isEqualTo(1);
@@ -294,11 +351,20 @@ class BalanceIntegrationTests extends IntegrationTestBase {
 				+ "WHERE name = ?)", TODAY.minusDays(days), name);
 	}
 
-	private String body(String name, String unit, int every, String nextCut) {
+	/** A new proof file is uploaded each time (create needs one; edit ignores it). */
+	private String body(Client client, String name, String unit, int every, String nextCut) {
+		return bodyNoProof(name, unit, every, nextCut).replace("}", ",\"fileIds\":[\"" + proof(client) + "\"]}");
+	}
+
+	private String bodyNoProof(String name, String unit, int every, String nextCut) {
 		return "{\"name\":\"" + name + "\",\"website\":\"https://www.twilio.com/console\",\"categoryId\":\"" + food()
 				+ "\",\"cut\":\"6.40\",\"unit\":\"" + unit + "\",\"every\":" + every + ",\"startAmount\":\"80\","
 				+ "\"lowLimit\":\"25\",\"warnDays\":7" + ((nextCut != null) ? ",\"nextCut\":\"" + nextCut + "\"" : "")
 				+ "}";
+	}
+
+	private static String proof(Client client) {
+		return FilesIntegrationTests.uploadedId(client.upload("r.pdf", "application/pdf", TestFiles.PDF));
 	}
 
 	private static String recharge(String amount, LocalDate date, String file, String note) {
