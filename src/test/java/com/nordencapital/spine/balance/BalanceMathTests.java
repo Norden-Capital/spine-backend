@@ -152,6 +152,11 @@ class BalanceMathTests {
 		assertThat(BalanceMath.urgency(money("100.00"), money("5.00"), money("25.00"), today.plusDays(20), 7, today))
 			.isEqualTo("GREEN");
 		assertThat(BalanceMath.urgency(money("100.00"), money("5.00"), null, null, 7, today)).isEqualTo("GREEN");
+		// No reminders (0): amber only from the limit.
+		assertThat(BalanceMath.urgency(money("41.60"), money("6.40"), money("25.00"), today.plusDays(1), 0, today))
+			.isEqualTo("GREEN");
+		assertThat(BalanceMath.urgency(money("28.00"), money("5.00"), money("25.00"), today.plusDays(1), 0, today))
+			.isEqualTo("AMBER");
 	}
 
 	private static BalanceSchedule.Cut cut(String unit, int every, LocalDate anchor, String amount) {

@@ -76,6 +76,7 @@ class BalanceTrashIntegrationTests extends IntegrationTestBase {
 		assertThat(trash).hasStatusOk();
 		assertThat(trash).bodyJson().extractingPath("$.length()").isEqualTo(1);
 		assertThat(trash).bodyJson().extractingPath("$[0].name").isEqualTo("Twilio");
+		assertThat(trash).bodyJson().extractingPath("$[0].remindDays").isEqualTo(List.of(7, 1));
 		assertThat(trash).bodyJson().extractingPath("$[0].deletedAt").isNotNull();
 		assertThat(trash).bodyJson().extractingPath("$[0].deletedBy.id").isEqualTo(emp.getId().toString());
 		MvcTestResult inTrash = b.get("/api/balances/" + id);
@@ -160,7 +161,7 @@ class BalanceTrashIntegrationTests extends IntegrationTestBase {
 		String file = FilesIntegrationTests.uploadedId(client.upload("r.pdf", "application/pdf", TestFiles.PDF));
 		return "{\"name\":\"" + name + "\",\"website\":null,\"categoryId\":\"" + food + "\","
 				+ "\"cuts\":[{\"amount\":\"6.40\",\"unit\":\"DAY\",\"every\":1}],\"startAmount\":\"80\","
-				+ "\"lowLimit\":\"25\",\"warnDays\":7,"
+				+ "\"lowLimit\":\"25\",\"remindDays\":[1,7],"
 				+ "\"fileIds\":[\"" + file + "\"]}";
 	}
 

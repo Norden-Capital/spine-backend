@@ -91,7 +91,7 @@ public class BalanceService {
 
 	private static final DateTimeFormatter DAY = DateTimeFormatter.ofPattern("EEE d MMM", Locale.ENGLISH);
 
-	private static final String COLUMNS = "id, name, website, category_id, low_limit, warn_days, note, start_amount, "
+	private static final String COLUMNS = "id, name, website, category_id, low_limit, remind_days, note, start_amount, "
 			+ "start_date, start_seq, created_by, created_at, updated_by, updated_at, deleted_at, deleted_by";
 
 	private static final String CUT_COLUMNS = "id, balance_id, position, label, amount, repeat_unit, repeat_every, "
@@ -102,6 +102,12 @@ public class BalanceService {
 
 	/** Longest cut label. */
 	static final int LABEL_MAX = 60;
+
+	/** The reminders when none are sent: 7, 3 and 1 days before empty. */
+	static final List<Integer> DEFAULT_REMIND_DAYS = List.of(7, 3, 1);
+
+	/** Most reminders a balance may have. */
+	static final int MAX_REMINDERS = 5;
 
 	private static final Logger logger = LoggerFactory.getLogger(BalanceService.class);
 
@@ -318,10 +324,10 @@ public class BalanceService {
 						request.categoryId(), request.fileIds(), valid.website(), true, null));
 		UUID id = UUID.randomUUID();
 		Timestamp now = Timestamp.from(this.clock.instant());
-		this.jdbc.update("INSERT INTO balances (id, name, website, category_id, low_limit, warn_days, note, "
+		this.jdbc.update("INSERT INTO balances (id, name, website, category_id, low_limit, remind_days, note, "
 				+ "start_amount, start_date, start_seq, created_by, created_at, updated_by, updated_at) "
-				+ "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)", id, request.name(), valid.website(),
-				request.categoryId(), valid.lowLimit(), valid.warnDays(), valid.note(), start, Date.valueOf(date),
+				+ "VALUES (?, ?, ?, ?, ?, ?::int[], ?, ?, ?, 1, ?, ?, ?, ?)", id, request.name(), valid.website(),
+				request.categoryId(), valid.lowLimit(), pgArray(valid.remindDays()), valid.note(), start, Date.valueOf(date),
 				actor.getId(), now, actor.getId(), now);
 		saveCuts(id, List.of(), valid.cuts());
 		event(id, "CREATED", date, start, null, start, expense.id(), actor.getId());
@@ -350,10 +356,11 @@ public class BalanceService {
 			start = row.schedule().guess(row.startAmount(), row.startDate(), today);
 			startDate = today;
 		}
-		this.jdbc.update("UPDATE balances SET name = ?, website = ?, category_id = ?, low_limit = ?, warn_days = ?, "
-				+ "note = ?, start_amount = ?, start_date = ?, updated_by = ?, updated_at = ? WHERE id = ?",
-				request.name(), valid.website(), request.categoryId(), valid.lowLimit(), valid.warnDays(), valid.note(),
-				start, Date.valueOf(startDate), actor.getId(), Timestamp.from(this.clock.instant()), id);
+		this.jdbc.update("UPDATE balances SET name = ?, website = ?, category_id = ?, low_limit = ?, "
+				+ "remind_days = ?::int[], note = ?, start_amount = ?, start_date = ?, updated_by = ?, updated_at = ? "
+				+ "WHERE id = ?",
+				request.name(), valid.website(), request.categoryId(), valid.lowLimit(), pgArray(valid.remindDays()),
+				valid.note(), start, Date.valueOf(startDate), actor.getId(), Timestamp.from(this.clock.instant()), id);
 		saveCuts(id, row.cuts(), valid.cuts());
 		this.logos.prefetch(valid.website());
 		checkAlerts(id);
@@ -540,7 +547,12 @@ public class BalanceService {
 
 	/**
 	 * COMPANY alerts to everyone: BALANCE_EMPTY (guess is $0), else BALANCE_LOW (under the
-	 * low limit) and BALANCE_SOON (empty within the warn days). None for a balance in the trash.
+	 * low limit) and BALANCE_SOON (a reminder). None for a balance in the trash.
+	 * <p>
+	 * Reminders: only the smallest remind day d with daysLeft ≤ d is sent (found at 2 days
+	 * left with [7, 3, 1]: the "3" one only). Each once per start point and empty date (a new
+	 * empty date arms them again). A bigger day that was skipped is never sent later, as
+	 * daysLeft only goes down.
 	 * @return how many alerts were added (all people)
 	 */
 	int checkAlerts(UUID id) {
@@ -565,14 +577,37 @@ public class BalanceService {
 			added += this.alerts.addForCompany(BALANCE_LOW, row.name() + " is below $" + Totals.money(row.lowLimit()),
 					"Guessed balance: $" + Totals.money(state.guess()) + ".", link, key + "low");
 		}
-		if (state.daysLeft() != null && state.daysLeft() <= row.warnDays()) {
-			added += this.alerts.addForCompany(BALANCE_SOON,
-					row.name() + " runs out in " + state.daysLeft() + ((state.daysLeft() == 1) ? " day" : " days"),
-					"Around " + DAY.format(state.emptyDate()) + ". Guessed balance: $" + Totals.money(state.guess())
-							+ ".",
-					link, key + "soon");
+		Integer remind = (state.daysLeft() != null) ? reminder(row.remindDays(), state.daysLeft()) : null;
+		if (remind != null) {
+			LocalDate empty = state.emptyDate();
+			String title;
+			String body;
+			if (state.daysLeft() <= 1) {
+				BigDecimal lastCut = row.schedule().taken(empty.minusDays(1), empty).setScale(2);
+				title = row.name() + " runs out tomorrow";
+				body = "The $" + Totals.money(lastCut) + " cut on " + DAY.format(empty)
+						+ " can fail. Top it up today.";
+			}
+			else {
+				title = row.name() + " runs out in " + state.daysLeft() + " days";
+				body = "Around " + DAY.format(empty) + ". Guessed balance: $" + Totals.money(state.guess())
+						+ ". Time to top it up.";
+			}
+			added += this.alerts.addForCompany(BALANCE_SOON, title, body, link,
+					key + "soon-" + empty + "-" + remind);
 		}
 		return added;
+	}
+
+	/** The smallest remind day that is at least daysLeft; null = none applies. */
+	static Integer reminder(List<Integer> remindDays, long daysLeft) {
+		Integer pick = null;
+		for (int d : remindDays) {
+			if (d >= daysLeft && (pick == null || d < pick)) {
+				pick = d;
+			}
+		}
+		return pick;
 	}
 
 	private static String alertPrefix(UUID id, int startSeq) {
@@ -598,7 +633,8 @@ public class BalanceService {
 		BigDecimal nextCutAmount = schedule.nextCutAmount(today);
 		return new State(guess, empty, low, daysLeft, schedule.nextCutAfter(today), nextCutAmount,
 				schedule.perMonth(), percent,
-				BalanceMath.urgency(guess, nextCutAmount, row.lowLimit(), empty, row.warnDays(), today));
+				BalanceMath.urgency(guess, nextCutAmount, row.lowLimit(), empty,
+						row.remindDays().isEmpty() ? 0 : row.remindDays().get(0), today));
 	}
 
 	private Valid check(BalanceRequest request, Row existing, LocalDate today) {
@@ -616,12 +652,55 @@ public class BalanceService {
 		if (lowLimit != null && lowLimit.compareTo(biggest) < 0) {
 			throw invalid("lowLimit: must be at least the biggest cut");
 		}
-		int warnDays = (request.warnDays() != null) ? request.warnDays() : 7;
-		if (warnDays < 0 || warnDays > 365) {
-			throw invalid("warnDays: must be 0 to 365");
-		}
+		List<Integer> remindDays = checkRemindDays(request.remindDays());
 		String note = (request.note() != null && !request.note().isBlank()) ? request.note().strip() : null;
-		return new Valid(cuts, Websites.normalize(request.website()), lowLimit, warnDays, note);
+		return new Valid(cuts, Websites.normalize(request.website()), lowLimit, remindDays, note);
+	}
+
+	/**
+	 * The reminders, biggest first: 0 to 5 days, each 1 to 365, no duplicates. Null = the
+	 * default [7, 3, 1]; [] = no reminders.
+	 */
+	static List<Integer> checkRemindDays(List<Integer> days) {
+		if (days == null) {
+			return DEFAULT_REMIND_DAYS;
+		}
+		if (days.size() > MAX_REMINDERS) {
+			throw invalid("remindDays: up to " + MAX_REMINDERS + " days");
+		}
+		Set<Integer> seen = new HashSet<>();
+		for (Integer d : days) {
+			if (d == null || d < 1 || d > 365) {
+				throw invalid("remindDays: each must be 1 to 365");
+			}
+			if (!seen.add(d)) {
+				throw invalid("remindDays: no duplicates");
+			}
+		}
+		return biggestFirst(days);
+	}
+
+	private static List<Integer> biggestFirst(List<Integer> days) {
+		List<Integer> sorted = new ArrayList<>(days);
+		sorted.sort(Comparator.reverseOrder());
+		return List.copyOf(sorted);
+	}
+
+	/** A Postgres int[] literal, like {7,3,1}. */
+	private static String pgArray(List<Integer> days) {
+		return "{" + String.join(",", days.stream().map(String::valueOf).toList()) + "}";
+	}
+
+	private static List<Integer> remindDays(ResultSet rs) throws SQLException {
+		java.sql.Array array = rs.getArray("remind_days");
+		if (array == null) {
+			return List.of();
+		}
+		List<Integer> days = new ArrayList<>();
+		for (Object d : (Object[]) array.getArray()) {
+			days.add(((Number) d).intValue());
+		}
+		return biggestFirst(days);
 	}
 
 	/**
@@ -767,7 +846,7 @@ public class BalanceService {
 
 	private static Row map(ResultSet rs, int rowNum) throws SQLException {
 		return new Row(rs.getObject("id", UUID.class), rs.getString("name"), rs.getString("website"),
-				rs.getObject("category_id", UUID.class), rs.getBigDecimal("low_limit"), rs.getInt("warn_days"),
+				rs.getObject("category_id", UUID.class), rs.getBigDecimal("low_limit"), remindDays(rs),
 				rs.getString("note"), rs.getBigDecimal("start_amount"), rs.getDate("start_date").toLocalDate(),
 				rs.getInt("start_seq"), rs.getObject("created_by", UUID.class), rs.getTimestamp("created_at").toInstant(),
 				rs.getObject("updated_by", UUID.class), rs.getTimestamp("updated_at").toInstant(),
@@ -804,12 +883,12 @@ public class BalanceService {
 		.thenComparing(Balance::emptyDate, Comparator.nullsLast(Comparator.naturalOrder()))
 		.thenComparing(Balance::name, String.CASE_INSENSITIVE_ORDER);
 
-	record Row(UUID id, String name, String website, UUID categoryId, BigDecimal lowLimit, int warnDays, String note,
-			BigDecimal startAmount, LocalDate startDate, int startSeq, UUID createdBy, Instant createdAt,
+	record Row(UUID id, String name, String website, UUID categoryId, BigDecimal lowLimit, List<Integer> remindDays,
+			String note, BigDecimal startAmount, LocalDate startDate, int startSeq, UUID createdBy, Instant createdAt,
 			UUID updatedBy, Instant updatedAt, Instant deletedAt, UUID deletedBy, List<CutRow> cuts) {
 
 		Row withCuts(List<CutRow> list) {
-			return new Row(this.id, this.name, this.website, this.categoryId, this.lowLimit, this.warnDays, this.note,
+			return new Row(this.id, this.name, this.website, this.categoryId, this.lowLimit, this.remindDays, this.note,
 					this.startAmount, this.startDate, this.startSeq, this.createdBy, this.createdAt, this.updatedBy,
 					this.updatedAt, this.deletedAt, this.deletedBy, List.copyOf(list));
 		}
@@ -838,7 +917,8 @@ public class BalanceService {
 			BigDecimal startAfter, UUID transactionId, UUID userId) {
 	}
 
-	private record Valid(List<CutRow> cuts, String website, BigDecimal lowLimit, int warnDays, String note) {
+	private record Valid(List<CutRow> cuts, String website, BigDecimal lowLimit, List<Integer> remindDays,
+			String note) {
 	}
 
 	private record Views(Map<UUID, Category> categories, Map<String, List<String>> logoUrls, Map<UUID, User> people,
@@ -885,7 +965,7 @@ public class BalanceService {
 			State s = state(row, this.today);
 			return new Balance(row.id(), row.name(), row.website(), logoUrls(row), category(row), cuts(row), s.nextCut(),
 					Totals.money(s.nextCutAmount()), Totals.money(row.schedule().biggest()),
-					(row.lowLimit() != null) ? Totals.money(row.lowLimit()) : null, row.warnDays(), row.note(),
+					(row.lowLimit() != null) ? Totals.money(row.lowLimit()) : null, row.remindDays(), row.note(),
 					Totals.money(row.startAmount()), row.startDate(), Totals.money(s.guess()), s.percent(),
 					Totals.money(s.perMonth()), s.emptyDate(), s.daysLeft(), s.guess().signum() <= 0,
 					s.belowLimitDate(), s.urgency(), user(row.createdBy()), row.createdAt(), user(row.updatedBy()),

@@ -5,6 +5,7 @@ import java.time.LocalDate;
 import java.util.List;
 import java.util.UUID;
 
+import io.swagger.v3.oas.annotations.media.ArraySchema;
 import io.swagger.v3.oas.annotations.media.Schema;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
@@ -36,14 +37,17 @@ public final class BalanceApi {
 	 * @param emptyDate the cut date that takes the guess to $0 (in the past or today when empty); null = too far
 	 * @param daysLeft days from today to emptyDate (0 or less when empty), null with emptyDate null
 	 * @param lowFrom the first date the guess is under lowLimit (null without a limit)
-	 * @param urgency RED (empty or under the limit), AMBER (empty within warnDays, or the next cut date goes
-	 * under the limit), GREEN
+	 * @param remindDays the reminders: days before empty, biggest first (e.g. [7, 3, 1]); empty = none
+	 * @param urgency RED (empty or under the limit), AMBER (empty within the biggest remind day, or the next
+	 * cut date goes under the limit), GREEN
 	 * @param canEdit true for everyone active in the company (owner and members)
 	 * @param deletedAt when it was moved to the trash; null = not in the trash (only the OWNER sees trashed ones)
 	 * @param deletedBy who moved it to the trash; null = not in the trash
 	 */
 	public record Balance(UUID id, String name, String website, List<String> logoUrls, CategoryRef category,
-			List<Cut> cuts, LocalDate nextCut, String nextCutAmount, String biggestCut, String lowLimit, int warnDays,
+			List<Cut> cuts, LocalDate nextCut, String nextCutAmount, String biggestCut, String lowLimit,
+			@ArraySchema(arraySchema = @Schema(description = "Reminder days before empty, biggest first; "
+					+ "empty = no reminders"), schema = @Schema(example = "7")) List<Integer> remindDays,
 			String note,
 			String startAmount, LocalDate startDate, String guess, int percent, String perMonth, LocalDate emptyDate,
 			Long daysLeft, boolean empty, LocalDate lowFrom, String urgency, UserRef createdBy, Instant createdAt,
@@ -102,8 +106,10 @@ public final class BalanceApi {
 			@Schema(nullable = true, description = "Create only (required): the first top-up, more than 0. It "
 					+ "becomes a company expense \"<name> recharge\". Ignored on edit: use fix.") String startAmount,
 			@Schema(nullable = true, description = "Optional low limit, at least the biggest cut") String lowLimit,
-			@Schema(nullable = true, description = "Warn this many days before empty (0-365, default 7)")
-			Integer warnDays,
+			@ArraySchema(arraySchema = @Schema(nullable = true, description = "Reminders: one alert this many "
+					+ "days before empty. 0 to 5 days, each 1 to 365, no duplicates. Null or missing = [7, 3, 1]; "
+					+ "[] = no reminders."), maxItems = 5, uniqueItems = true,
+					schema = @Schema(minimum = "1", maximum = "365", example = "7")) List<Integer> remindDays,
 			@Schema(nullable = true) @Size(max = 500) String note,
 			@Schema(nullable = true, description = "Create only (REQUIRED): 1 to 5 proof files you just uploaded, "
 					+ "for the first top-up expense. Ignored on edit.") List<UUID> fileIds,

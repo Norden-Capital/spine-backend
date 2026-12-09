@@ -104,16 +104,17 @@ record BalanceMath(String unit, int every, LocalDate anchor) {
 	}
 
 	/**
-	 * RED: empty, or under the low limit. AMBER: empty within the warn days, or the next
-	 * cut date takes it under the limit. GREEN: OK.
+	 * RED: empty, or under the low limit. AMBER: empty within the biggest remind day, or the
+	 * next cut date takes it under the limit. GREEN: OK.
 	 * @param cut the money taken on the next cut date (all cuts of that day)
+	 * @param warnDays the biggest remind day; 0 = no reminders (AMBER only from the limit)
 	 */
 	static String urgency(BigDecimal guess, BigDecimal cut, BigDecimal limit, LocalDate emptyDate, int warnDays,
 			LocalDate today) {
 		if (guess.signum() <= 0 || (limit != null && guess.compareTo(limit) < 0)) {
 			return "RED";
 		}
-		boolean soon = emptyDate != null && ChronoUnit.DAYS.between(today, emptyDate) <= warnDays;
+		boolean soon = warnDays > 0 && emptyDate != null && ChronoUnit.DAYS.between(today, emptyDate) <= warnDays;
 		boolean crossesLimit = limit != null && guess.subtract(cut).compareTo(limit) < 0;
 		return (soon || crossesLimit) ? "AMBER" : "GREEN";
 	}

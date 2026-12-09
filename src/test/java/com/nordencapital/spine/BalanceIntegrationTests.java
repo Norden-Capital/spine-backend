@@ -589,7 +589,7 @@ class BalanceIntegrationTests extends IntegrationTestBase {
 
 	private String cutsBody(Client client, String name, String cuts, String lowLimit, String start) {
 		return "{\"name\":\"" + name + "\",\"website\":null,\"categoryId\":\"" + food() + "\",\"cuts\":" + cuts
-				+ ",\"startAmount\":\"" + start + "\",\"lowLimit\":\"" + lowLimit + "\",\"warnDays\":7,"
+				+ ",\"startAmount\":\"" + start + "\",\"lowLimit\":\"" + lowLimit + "\","
 				+ "\"fileIds\":[\"" + proof(client) + "\"]}";
 	}
 
@@ -611,7 +611,7 @@ class BalanceIntegrationTests extends IntegrationTestBase {
 		return "{\"name\":\"" + name + "\",\"website\":\"https://www.twilio.com/console\",\"categoryId\":\"" + food()
 				+ "\",\"cuts\":[{\"amount\":\"6.40\",\"unit\":\"" + unit + "\",\"every\":" + every
 				+ ((nextCut != null) ? ",\"nextCut\":\"" + nextCut + "\"" : "") + "}],\"startAmount\":\"80\","
-				+ "\"lowLimit\":\"25\",\"warnDays\":7}";
+				+ "\"lowLimit\":\"25\"}";
 	}
 
 	private static String proof(Client client) {
