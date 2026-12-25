@@ -27,7 +27,7 @@ public class DashboardController {
 	}
 
 	@Operation(summary = "The company dashboard",
-			description = "Totals, comparison, 12 months, days, categories, the 5 biggest expenses, people (OWNER only, else null) and what is coming "
+			description = "Totals, comparison, 12 months, days, categories, the 5 biggest expenses, people and what is coming "
 					+ "in the next 14 days. The current period is compared with the same number of days of the period "
 					+ "before; a finished one with the whole period before.")
 	@ApiResponse(responseCode = "200", description = "OK")

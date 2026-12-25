@@ -38,7 +38,6 @@ import com.nordencapital.spine.report.DashboardResponse.Month;
 import com.nordencapital.spine.report.DashboardResponse.Previous;
 import com.nordencapital.spine.transaction.TransactionResponse.UserRef;
 import com.nordencapital.spine.user.Actors;
-import com.nordencapital.spine.user.Role;
 import com.nordencapital.spine.user.User;
 import com.nordencapital.spine.user.UserRepository;
 
@@ -97,7 +96,7 @@ public class DashboardService {
 	 */
 	@Transactional(readOnly = true)
 	public DashboardResponse dashboard(AuthUser principal, String periodText, String dateText) {
-		User viewer = this.actors.active(principal);
+		this.actors.active(principal);
 		LocalDate today = LocalDate.now(this.clock.withZone(BalanceService.ZONE));
 		DashboardPeriod period = period(periodText);
 		Range range = period.containing(date(dateText, today));
@@ -121,7 +120,7 @@ public class DashboardService {
 		return new DashboardResponse(period.name(), range.from(), range.to(), today, range.contains(today),
 				now.counts().getOrDefault("EXPENSE", 0L), now.counts().getOrDefault("INCOME", 0L), now.totals(),
 				new Previous(previous.from(), previous.to(), before.totalOut(), before.totalIn()), months(range, today),
-				expenses, income, biggest(range), daily, (viewer.getRole() == Role.OWNER) ? members(range) : null,
+				expenses, income, biggest(range), daily, members(range),
 				coming(today));
 	}
 
@@ -229,7 +228,7 @@ public class DashboardService {
 			String parentName, String icon, String[] websites) {
 	}
 
-	/** Expenses per person who added them, biggest first. For the OWNER only (see the caller). */
+	/** Expenses per person who added them, biggest first. Everyone sees it. */
 	private List<MemberSpend> members(Range range) {
 		Map<UUID, User> people = new HashMap<>();
 		this.users.findAll().forEach((u) -> people.put(u.getId(), u));

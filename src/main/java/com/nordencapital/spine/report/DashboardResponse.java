@@ -24,13 +24,13 @@ import com.nordencapital.spine.transaction.TransactionResponse.UserRef;
  * @param incomeCategories income per category, biggest first
  * @param biggest the 5 largest expenses of the period, biggest first (ties: newest first)
  * @param daily money per day (MONTH and QUARTER; empty lists for YEAR)
- * @param members expenses per person, biggest first; null unless the caller is the OWNER
+ * @param members expenses per person, biggest first; the same for everyone
  * @param coming the next 14 days (does not depend on the period)
  */
 public record DashboardResponse(String period, LocalDate from, LocalDate to, LocalDate today, boolean current,
 		long count, long incomeCount, Totals totals, Previous previous, List<Month> months,
 		List<CategorySpend> categories, List<CategoryIncome> incomeCategories, List<BigExpense> biggest, Daily daily,
-		@Schema(nullable = true, description = "OWNER only, else null") List<MemberSpend> members, Coming coming) {
+		List<MemberSpend> members, Coming coming) {
 
 	/** The time before, to compare with: the same number of days when the period is the current one. */
 	@Schema(name = "DashboardPrevious")

@@ -353,7 +353,7 @@ class DashboardIntegrationTests extends IntegrationTestBase {
 	}
 
 	@Test
-	void peopleAreForTheOwnerOnly() {
+	void everyoneSeesThePeople() {
 		expense("10", "2026-12-02", this.food, this.boss);
 		expense("30", "2026-12-03", this.food, this.emp);
 		expense("5", "2026-12-04", this.food, this.emp);
@@ -368,7 +368,11 @@ class DashboardIntegrationTests extends IntegrationTestBase {
 		eq(owner, "$.members[1].out", "10.00");
 
 		String member = ok(this.e, "");
-		eq(member, "$.members", null); // the field is there, and null
+		eq(member, "$.members.length()", 2);
+		eq(member, "$.members[0].user.id", this.emp.getId().toString());
+		eq(member, "$.members[0].out", "35.00");
+		eq(member, "$.members[1].user.id", this.boss.getId().toString());
+		eq(member, "$.members[1].out", "10.00");
 		eq(member, "$.totals.out", "45.00");
 	}
 
