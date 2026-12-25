@@ -44,6 +44,7 @@ import com.nordencapital.spine.category.CategoryRepository;
 import com.nordencapital.spine.category.CategoryService;
 import com.nordencapital.spine.common.ApiException;
 import com.nordencapital.spine.common.CategoryKinds;
+import com.nordencapital.spine.common.ComingItem;
 import com.nordencapital.spine.common.Money;
 import com.nordencapital.spine.common.Names;
 import com.nordencapital.spine.common.Recurrence;
@@ -179,6 +180,56 @@ public class CompanyRecurring {
 		User user = this.actors.active(principal);
 		LocalDate today = today(user.getId());
 		return occurrences(SHOWN_DUE, List.of(Date.valueOf(today)), today, user);
+	}
+
+	/**
+	 * The repeat expenses (not income, not in the trash) still to pay up to {@code to}
+	 * (included), oldest date first:
+	 * <ul>
+	 * <li>overdue: every reminder still DUE before {@code today}, like "Due soon" (also when
+	 * the repeat is now paused or finished);</li>
+	 * <li>from {@code today}: every date of the series, without the saved (DONE), skipped and
+	 * paused ones, plus reminders still DUE on a date the series no longer has.</li>
+	 * </ul>
+	 */
+	@Transactional(readOnly = true)
+	public List<ComingItem> coming(LocalDate today, LocalDate to) {
+		List<Row> rows = this.jdbc.query("SELECT " + COLUMNS + " FROM company_recurring WHERE deleted_at IS NULL "
+				+ "AND type = 'EXPENSE' ORDER BY lower(description), id", CompanyRecurring::map);
+		Map<UUID, List<LocalDate>> overdue = new HashMap<>();
+		this.jdbc.query("SELECT o.recurring_id, o.due_date FROM company_recurring_occurrences o WHERE o.status = 'DUE' "
+				+ "AND " + LIVE + " AND o.due_date < ?", (rs) -> {
+					overdue.computeIfAbsent(rs.getObject("recurring_id", UUID.class), (k) -> new ArrayList<>())
+						.add(rs.getDate("due_date").toLocalDate());
+				}, Date.valueOf(today));
+		Views views = views(rows, today);
+		int days = (int) ChronoUnit.DAYS.between(today, to) + 1;
+		List<ComingItem> items = new ArrayList<>();
+		for (Row row : rows) {
+			java.util.Set<LocalDate> dates = new java.util.TreeSet<>(overdue.getOrDefault(row.id(), List.of()));
+			if (!row.paused()) {
+				Map<LocalDate, String> made = views.occurrences().getOrDefault(row.id(), Map.of());
+				java.util.Set<LocalDate> skipped = views.skips().getOrDefault(row.id(), java.util.Set.of());
+				LocalDate end = (row.endDate() != null && row.endDate().isBefore(to)) ? row.endDate() : to;
+				java.util.Set<LocalDate> next = new java.util.TreeSet<>(
+						Recurrence.dates(row.startDate(), row.unit(), row.every(), today, end, days));
+				next.removeIf((date) -> made.containsKey(date) || skipped.contains(date));
+				made.forEach((date, status) -> {
+					if ("DUE".equals(status) && !date.isAfter(to)) {
+						next.add(date);
+					}
+				});
+				next.removeIf((date) -> row.pausedUntil() != null && date.isBefore(row.pausedUntil()));
+				dates.addAll(next);
+			}
+			CategoryRef category = views.category(row);
+			for (LocalDate date : dates) {
+				items.add(new ComingItem(ComingItem.REPEAT, row.id(), row.description(), null, date,
+						Totals.money(row.amount()), views.logoUrls(row), (category != null) ? category.icon() : null));
+			}
+		}
+		items.sort(java.util.Comparator.comparing(ComingItem::date));
+		return items;
 	}
 
 	/**

@@ -50,6 +50,7 @@ import com.nordencapital.spine.category.CategoryRepository;
 import com.nordencapital.spine.category.CategoryService;
 import com.nordencapital.spine.common.ApiException;
 import com.nordencapital.spine.common.CategoryKinds;
+import com.nordencapital.spine.common.ComingItem;
 import com.nordencapital.spine.common.Money;
 import com.nordencapital.spine.common.Recurrence;
 import com.nordencapital.spine.common.Totals;
@@ -85,7 +86,7 @@ public class BalanceService {
 	public static final String BALANCE_EMPTY = "BALANCE_EMPTY";
 
 	/** The company day. */
-	static final ZoneId ZONE = ZoneId.of("Africa/Casablanca");
+	public static final ZoneId ZONE = ZoneId.of("Africa/Casablanca");
 
 	private static final Pattern MONEY_OR_ZERO = Pattern.compile(Money.PATTERN);
 
@@ -169,6 +170,50 @@ public class BalanceService {
 			amber += "AMBER".equals(item.urgency()) ? 1 : 0;
 		}
 		return new BalanceList(new Summary(items.size(), Totals.money(perMonth), red + amber, red, amber), items);
+	}
+
+	/**
+	 * Every cut from {@code today} to {@code to} (both included) of the balances not in the
+	 * trash, per balance in date order (same day: cut order). A balance's cuts stop once its
+	 * guess is 0; the one that empties it takes only what was left, like in the history.
+	 */
+	@Transactional(readOnly = true)
+	public List<ComingItem> coming(LocalDate today, LocalDate to) {
+		List<Row> rows = withCuts(this.jdbc.query(
+				"SELECT " + COLUMNS + " FROM balances WHERE deleted_at IS NULL ORDER BY lower(name), id",
+				BalanceService::map));
+		Views views = views(rows, null);
+		List<ComingItem> items = new ArrayList<>();
+		for (Row row : rows) {
+			// The guess of today already has today's cuts taken away: start from the end of yesterday.
+			LocalDate after = row.startDate().isBefore(today) ? today.minusDays(1) : row.startDate();
+			BigDecimal left = row.schedule().guess(row.startAmount(), row.startDate(), after);
+			List<ComingCut> cuts = new ArrayList<>();
+			for (CutRow cut : row.cuts()) {
+				BalanceMath math = cut.math();
+				long first = math.firstAfter(after);
+				long count = math.cutsBetween(after, to);
+				for (long k = 0; k < count; k++) {
+					cuts.add(new ComingCut(math.cut(first + k), cut));
+				}
+			}
+			cuts.sort(Comparator.comparing(ComingCut::date));
+			CategoryRef category = views.category(row);
+			for (ComingCut coming : cuts) {
+				if (left.signum() <= 0) {
+					break;
+				}
+				BigDecimal take = coming.cut().amount().min(left);
+				left = left.subtract(take);
+				items.add(new ComingItem(ComingItem.BALANCE_CUT, row.id(), row.name(), coming.cut().label(),
+						coming.date(), Totals.money(take), views.logoUrls(row),
+						(category != null) ? category.icon() : null));
+			}
+		}
+		return items;
+	}
+
+	private record ComingCut(LocalDate date, CutRow cut) {
 	}
 
 	/**
