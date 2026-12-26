@@ -29,9 +29,10 @@ public class DashboardController {
 	@Operation(summary = "The company dashboard",
 			description = "Totals, comparison, 12 months, days, categories, the 5 biggest expenses, people and what is coming "
 					+ "in the next 14 days. The current period is compared with the same number of days of the period "
-					+ "before; a finished one with the whole period before.")
+					+ "before; a finished one with the whole period before. With from and to: exactly these days, "
+					+ "compared with the same number of days just before (period and date are then not used).")
 	@ApiResponse(responseCode = "200", description = "OK")
-	@ApiResponse(responseCode = "400", description = "validation_error (bad period or date, or the period has not started)",
+	@ApiResponse(responseCode = "400", description = "validation_error (bad period or date, the period has not started, or a bad range)",
 			content = @Content(schema = @Schema(implementation = ApiError.class)))
 	@ApiResponse(responseCode = "401", description = "unauthorized",
 			content = @Content(schema = @Schema(implementation = ApiError.class)))
@@ -40,8 +41,12 @@ public class DashboardController {
 			@Parameter(description = "Default MONTH", schema = @Schema(allowableValues = { "MONTH", "QUARTER", "YEAR" }))
 			@RequestParam(required = false) String period,
 			@Parameter(description = "Any day of the period, YYYY-MM-DD (default today, Morocco time)") @RequestParam(
-					required = false) String date) {
-		return this.service.dashboard(actor, period, date);
+					required = false) String date,
+			@Parameter(description = "First day of a free range, YYYY-MM-DD. Needs to") @RequestParam(
+					required = false) String from,
+			@Parameter(description = "Last day of a free range (included), YYYY-MM-DD, not after today. Needs from") @RequestParam(
+					required = false) String to) {
+		return this.service.dashboard(actor, period, date, from, to);
 	}
 
 }

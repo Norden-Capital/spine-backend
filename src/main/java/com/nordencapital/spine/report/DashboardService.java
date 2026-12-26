@@ -5,6 +5,7 @@ import java.time.Clock;
 import java.time.LocalDate;
 import java.time.YearMonth;
 import java.time.format.DateTimeParseException;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -55,6 +56,12 @@ public class DashboardService {
 	/** The "coming" list goes from today to this many days later (included). */
 	private static final int COMING_DAYS = 14;
 
+	/** The name of a free range (from and to) in the answer. */
+	private static final String CUSTOM = "CUSTOM";
+
+	/** A free range longer than this has no numbers per day (like a year). */
+	private static final int DAILY_MAX_DAYS = 92;
+
 	/** How many of the largest expenses are shown. */
 	private static final int BIGGEST = 5;
 
@@ -92,34 +99,52 @@ public class DashboardService {
 	/**
 	 * @param periodText MONTH (default), QUARTER or YEAR
 	 * @param dateText any day of the period (default today)
+	 * @param fromText first day of a free range; with {@code toText}, instead of a period
+	 * @param toText last day of the free range (included), not after today
 	 * @throws ApiException 400 {@code validation_error} (bad value, or a period that has not started)
 	 */
 	@Transactional(readOnly = true)
-	public DashboardResponse dashboard(AuthUser principal, String periodText, String dateText) {
+	public DashboardResponse dashboard(AuthUser principal, String periodText, String dateText, String fromText,
+			String toText) {
 		this.actors.active(principal);
 		LocalDate today = LocalDate.now(this.clock.withZone(BalanceService.ZONE));
+		if (hasText(fromText) || hasText(toText)) {
+			Range range = freeRange(fromText, toText, today);
+			long days = ChronoUnit.DAYS.between(range.from(), range.to()) + 1;
+			Range before = new Range(range.from().minusDays(days), range.from().minusDays(1));
+			return numbers(CUSTOM, range, before, before, days <= DAILY_MAX_DAYS, false, today);
+		}
 		DashboardPeriod period = period(periodText);
 		Range range = period.containing(date(dateText, today));
 		if (range.from().isAfter(today)) {
 			throw invalid("date: this period has not started yet");
 		}
-		Range previous = period.previous(range, today);
+		return numbers(period.name(), range, period.previous(range, today), period.before(range),
+				period != DashboardPeriod.YEAR, range.contains(today), today);
+	}
+
+	/**
+	 * @param previous what the range is compared with
+	 * @param before the whole time before, for the numbers per day
+	 * @param perDay with numbers per day
+	 */
+	private DashboardResponse numbers(String name, Range range, Range previous, Range before, boolean perDay,
+			boolean current, LocalDate today) {
 
 		Sums now = sums(range);
-		Totals before = sums(previous).totals();
+		Totals then = sums(previous).totals();
 		List<CategorySpend> expenses = categories("EXPENSE", range, previous).stream()
 			.map((c) -> new CategorySpend(c.id(), c.name(), c.icon(), c.parentName(), c.total(), c.previousTotal()))
 			.toList();
 		List<CategoryIncome> income = categories("INCOME", range, previous).stream()
 			.map((c) -> new CategoryIncome(c.id(), c.name(), c.icon(), c.parentName(), c.total(), c.previousTotal()))
 			.toList();
-		Daily daily = (period == DashboardPeriod.YEAR) ? new Daily(List.of(), List.of())
-				: new Daily(days(range.from(), range.to().isAfter(today) ? today : range.to()),
-						days(period.before(range).from(), period.before(range).to()));
+		Daily daily = perDay ? new Daily(days(range.from(), range.to().isAfter(today) ? today : range.to()),
+				days(before.from(), before.to())) : new Daily(List.of(), List.of());
 
-		return new DashboardResponse(period.name(), range.from(), range.to(), today, range.contains(today),
+		return new DashboardResponse(name, range.from(), range.to(), today, current,
 				now.counts().getOrDefault("EXPENSE", 0L), now.counts().getOrDefault("INCOME", 0L), now.totals(),
-				new Previous(previous.from(), previous.to(), before.totalOut(), before.totalIn()), months(range, today),
+				new Previous(previous.from(), previous.to(), then.totalOut(), then.totalIn()), months(range, today),
 				expenses, income, biggest(range), daily, members(range),
 				coming(today));
 	}
@@ -268,20 +293,43 @@ public class DashboardService {
 		}
 	}
 
-	private static LocalDate date(String text, LocalDate today) {
-		if (text == null || text.isBlank()) {
-			return today;
+	private static boolean hasText(String text) {
+		return text != null && !text.isBlank();
+	}
+
+	private static Range freeRange(String fromText, String toText, LocalDate today) {
+		if (!hasText(fromText) || !hasText(toText)) {
+			throw invalid("from, to: both are needed");
 		}
+		Range range = new Range(day("from", fromText), day("to", toText));
+		if (range.to().isBefore(range.from())) {
+			throw invalid("to: must not be before from");
+		}
+		if (range.to().isAfter(today)) {
+			throw invalid("to: must not be after today");
+		}
+		return range;
+	}
+
+	private static LocalDate day(String name, String text) {
 		LocalDate date;
 		try {
 			date = LocalDate.parse(text);
 		}
 		catch (DateTimeParseException ex) {
-			throw invalid("date: must be a real date like 2026-03-31");
+			throw invalid(name + ": must be a real date like 2026-03-31");
 		}
 		if (date.getYear() < MIN_YEAR) {
-			throw invalid("date: must be " + MIN_YEAR + " or later");
+			throw invalid(name + ": must be " + MIN_YEAR + " or later");
 		}
+		return date;
+	}
+
+	private static LocalDate date(String text, LocalDate today) {
+		if (!hasText(text)) {
+			return today;
+		}
+		LocalDate date = day("date", text);
 		if (date.isAfter(today.plusYears(1))) {
 			throw invalid("date: this period has not started yet"); // also keeps huge years out of the date math
 		}

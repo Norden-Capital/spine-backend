@@ -164,6 +164,49 @@ class DashboardIntegrationTests extends IntegrationTestBase {
 	}
 
 	@Test
+	void aFreeRangeIsComparedWithTheSameNumberOfDaysBefore() {
+		expense("1", "2026-11-20", this.food, this.emp); // first day
+		expense("2", "2026-12-05", this.food, this.boss); // last day
+		income("50", "2026-12-01");
+		expense("100", "2026-12-06", this.food, this.emp); // after
+		expense("4", "2026-11-19", this.food, this.emp); // last day before
+		expense("8", "2026-11-04", this.food, this.emp); // 16 days before
+		expense("200", "2026-11-03", this.food, this.emp); // too old
+
+		String json = ok(this.b, "?from=2026-11-20&to=2026-12-05");
+		eq(json, "$.period", "CUSTOM");
+		eq(json, "$.from", "2026-11-20");
+		eq(json, "$.to", "2026-12-05");
+		eq(json, "$.current", false);
+		eq(json, "$.count", 2);
+		eq(json, "$.totals.out", "3.00");
+		eq(json, "$.totals.in", "50.00");
+		eq(json, "$.previous.from", "2026-11-04");
+		eq(json, "$.previous.to", "2026-11-19");
+		eq(json, "$.previous.out", "12.00");
+		eq(json, "$.categories[0].out", "3.00");
+		eq(json, "$.categories[0].previousOut", "12.00");
+		eq(json, "$.months[11].month", "2026-12");
+		eq(json, "$.daily.current.length()", 16);
+		eq(json, "$.daily.previous.length()", 16);
+		eq(json, "$.daily.current[15].out", "2.00");
+		eq(json, "$.daily.previous[0].out", "8.00");
+		sumsMatchTheTotals(json);
+
+		// One day, today: compared with yesterday.
+		String one = ok(this.b, "?from=2026-12-25&to=2026-12-25");
+		eq(one, "$.previous.from", "2026-12-24");
+		eq(one, "$.previous.to", "2026-12-24");
+		eq(one, "$.daily.current.length()", 1);
+
+		// A long one has no days, like a year.
+		String all = ok(this.b, "?from=2026-01-01&to=2026-12-25");
+		eq(all, "$.totals.out", "315.00");
+		eq(all, "$.daily.current.length()", 0);
+		eq(all, "$.daily.previous.length()", 0);
+	}
+
+	@Test
 	void twelveMonthsAcrossAYearChangeWithEmptyOnes() {
 		today("2026-03-10");
 		expense("999", "2025-03-31", this.food, this.emp); // too old
@@ -534,7 +577,9 @@ class DashboardIntegrationTests extends IntegrationTestBase {
 	void badParameters() {
 		for (String query : List.of("?period=WEEK", "?period=month", "?date=2026-02-30", "?date=25/12/2026",
 				"?date=2027-01-01", "?period=YEAR&date=2027-01-01", "?period=QUARTER&date=2027-03-01",
-				"?date=0001-01-01", "?date=-999999999-01-01", "?date=%2B999999999-12-31")) {
+				"?date=0001-01-01", "?date=-999999999-01-01", "?date=%2B999999999-12-31", "?from=2026-12-01",
+				"?to=2026-12-01", "?from=2026-12-02&to=2026-12-01", "?from=2026-12-01&to=2026-12-26",
+				"?from=2026-02-30&to=2026-12-01", "?from=0001-01-01&to=2026-12-01")) {
 			MvcTestResult result = this.b.get(URL + query);
 			assertThat(result).as(query).hasStatus(HttpStatus.BAD_REQUEST);
 			assertThat(result).bodyJson().extractingPath("$.error").isEqualTo("validation_error");

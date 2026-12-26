@@ -12,11 +12,11 @@ import com.nordencapital.spine.transaction.TransactionResponse.UserRef;
 
 /**
  * The company dashboard. Money is text like "123.45" (USD).
- * @param period MONTH, QUARTER or YEAR
+ * @param period MONTH, QUARTER, YEAR, or CUSTOM for a free range (from and to)
  * @param from first day of the period
  * @param to last day of the period
  * @param today the company day (Morocco)
- * @param current today is inside the period
+ * @param current today is inside the period (never for CUSTOM: its days are all over or today)
  * @param count number of EXPENSE transactions in the period
  * @param incomeCount number of INCOME transactions in the period
  * @param months 12 months, oldest first
